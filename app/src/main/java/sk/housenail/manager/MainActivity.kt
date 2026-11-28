@@ -116,6 +116,7 @@ class MainActivity : ComponentActivity() {
     private var themeName by mutableStateOf("mint")
     private var lastSync by mutableStateOf<String?>(null)
     private var screen by mutableStateOf("main")
+    private var printedCodeToBind by mutableStateOf<String?>(null)
     private var reportPeriod by mutableStateOf("Tháng")
     private var reportAnchor by mutableStateOf(LocalDate.now(zone))
     private var reportRows by mutableStateOf<List<JSONObject>>(emptyList())
@@ -552,6 +553,9 @@ class MainActivity : ComponentActivity() {
                             when {
                                 selectedBooking != null -> BookingDetail(p, selectedBooking!!)
                                 selectedMember != null -> MemberDetail(p, selectedMember!!)
+                                !staffAccount && screen == "printed-cards" -> PrintedCards(api, printedCodeToBind, ::memberIdentifier, ::normalizePhone, { id ->
+                                    screen = "main"; printedCodeToBind = null; selectedMember = id; memberRefresh++; loadMembers()
+                                }, ::openLogin)
                                 !staffAccount && screen == "staff-management" -> StaffManagementScreen(api, ::openLogin)
                                 !staffAccount && screen == "booking-hub" -> BookingOperationsHub(p)
                                 !staffAccount && screen == "booking-capacity" -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) { BookingCapacitySettings(p) }
@@ -617,6 +621,7 @@ class MainActivity : ComponentActivity() {
         val title = when {
             selectedBooking != null -> "Chi tiết lịch"
             selectedMember != null -> "Thẻ khách"
+            screen == "printed-cards" -> "Thẻ QR in sẵn"
             screen == "reports" -> if(reportSelected==null)"Báo cáo tuần · tháng · năm" else reportSelected!!
             screen == "insights" -> if(insightSelected==null)"Khách hàng 360°" else insightSelected!!
             screen == "diagnostics" -> "Chẩn đoán kết nối"
@@ -1736,6 +1741,9 @@ class MainActivity : ComponentActivity() {
                         label = { Text("Tạo thẻ cho khách") }, modifier = Modifier.weight(1f))
                 }
             }
+            if (!staffAccount) item {
+                OutlinedButton(onClick = { printedCodeToBind = null; screen = "printed-cards" }, modifier = Modifier.fillMaxWidth()) { Text("Thẻ QR in sẵn") }
+            }
             if (creatingCard) item {
                 CreateMemberCard(p) { cardId ->
                     creatingCard = false
@@ -1938,6 +1946,7 @@ class MainActivity : ComponentActivity() {
         var confirmLock by remember(phone) { mutableStateOf(false) }
         var confirmDuplicate by remember(phone) { mutableStateOf<JSONObject?>(null) }
         var bookingChoices by remember(phone) { mutableStateOf<List<JSONObject>>(emptyList()) }
+        var unassignedPrinted by remember(phone) { mutableStateOf(false) }
         var feedback by remember(phone) { mutableStateOf("") }
         val visitLimit = if (staffAccount) 5 else 6
         var busy by remember(phone) { mutableStateOf(false) }
@@ -1945,12 +1954,14 @@ class MainActivity : ComponentActivity() {
 
         LaunchedEffect(phone, memberRefresh) {
             busy = true
+            unassignedPrinted = false
             try {
                 val results = withContext(Dispatchers.IO) {
                     api.callArray("adminLoyaltyFind", JSONArray().put(phone))
                 }
+                unassignedPrinted = results.length() == 0 && Regex("HNP[A-F0-9]{32}").matches(phone)
                 card = if (results.length() == 1) results.optJSONObject(0) else null
-                feedback = if (results.length() > 1) "Có nhiều thẻ trùng số. Hãy xử lý trên website." else if(results.length()==0) "Không tìm thấy thẻ." else ""
+                feedback = if (results.length() > 1) "Có nhiều thẻ trùng số. Hãy xử lý trên website." else if(unassignedPrinted) "QR in chưa gắn với hồ sơ khách." else if(results.length()==0) "Không tìm thấy thẻ." else ""
                 noShowCount = if (staffAccount) null else try {
                     val details = withContext(Dispatchers.IO) {
                         api.callArray("adminNoShowCustomerInfo", JSONArray().put(JSONArray().put(phone)))
@@ -2012,6 +2023,9 @@ class MainActivity : ComponentActivity() {
             if(busy) item { LinearProgressIndicator(Modifier.fillMaxWidth(), color=p.accent) }
             if(feedback.isNotBlank()) item { Text(feedback,fontSize=12.sp,
                 color=if(feedback.startsWith("Đã")) p.accent else MaterialTheme.colorScheme.error) }
+            if (unassignedPrinted && !staffAccount) item {
+                Button(onClick = { printedCodeToBind = phone; selectedMember = null; screen = "printed-cards" }) { Text("Gắn mã vừa quét cho khách") }
+            }
             card?.let { c ->
                 item { VIPMemberCard(p, c) }
                 item {
@@ -2134,7 +2148,7 @@ class MainActivity : ComponentActivity() {
                 confirmLock=false
                 val isLocked=card?.optString("lockStatus")=="locked"
                 mutateMember("adminLoyaltySetLock",
-                    JSONArray().put(phone).put(!isLocked).put(if(isLocked)"" else lockReason.trim()),
+                    JSONArray().put(card?.optString("cardId") ?: phone).put(!isLocked).put(if(isLocked)"" else lockReason.trim()),
                     if(isLocked)"Đã mở khóa thẻ." else "Đã khóa thẻ.")
             }){Text("Xác nhận")}},
             dismissButton={TextButton(onClick={confirmLock=false}){Text("Không")}})
@@ -2144,7 +2158,7 @@ class MainActivity : ComponentActivity() {
                 " sẽ xóa tiến độ tích điểm. Lịch hẹn và lịch sử không đến vẫn được giữ.")},
             confirmButton={TextButton(onClick={
                 confirmDelete=false
-                mutateMember("adminLoyaltyDeleteCard",JSONArray().put(phone),"Đã hủy thẻ.",true)
+                mutateMember("adminLoyaltyDeleteCard",JSONArray().put(card?.optString("cardId") ?: phone),"Đã hủy thẻ.",true)
             }){Text("Hủy thẻ vĩnh viễn",color=MaterialTheme.colorScheme.error)}},
             dismissButton={TextButton(onClick={confirmDelete=false}){Text("Không")}})
     }
@@ -3767,18 +3781,19 @@ class MainActivity : ComponentActivity() {
 
     private fun memberIdentifier(input: String): String? {
         val value = input.trim()
-        if (value.matches(Regex("^HN[A-F0-9]{32}$"))) return value
-        if (value.contains("://")) {
-            val uri = runCatching { android.net.Uri.parse(value) }.getOrNull() ?: return null
-            if (!uri.scheme.equals("https", true) || !uri.host.equals("housenail.sk", true)
-                || uri.userInfo != null || (uri.port != -1 && uri.port != 443)
-                || uri.fragment != null || uri.path !in listOf("/admin.html", "/admin")) return null
-            val id = uri.getQueryParameters("memberPhone").singleOrNull() ?: return null
-            if (id.matches(Regex("^HN[A-F0-9]{32}$"))) return id
-            if (id.contains("://")) return null
-            return normalizePhone(id)
+        val opaque = Regex("HNP?[A-F0-9]{32}")
+        if (opaque.matches(value)) return value
+        if (!value.contains("://")) return normalizePhone(value)
+        val uri = runCatching { android.net.Uri.parse(value) }.getOrNull() ?: return null
+        if (!uri.scheme.equals("https", true) || !uri.host.equals("housenail.sk", true) ||
+            uri.userInfo != null || (uri.port != -1 && uri.port != 443) || uri.fragment != null) return null
+        return when (uri.path) {
+            "/loyalty", "/loyalty.html" -> uri.getQueryParameters("card").singleOrNull()?.takeIf(opaque::matches)
+            "/admin", "/admin.html" -> uri.getQueryParameters("memberPhone").singleOrNull()?.let {
+                if (opaque.matches(it)) it else if (!it.contains("://")) normalizePhone(it) else null
+            }
+            else -> null
         }
-        return normalizePhone(value)
     }
 
     private fun normalizePhone(input: String): String? {
