@@ -2009,7 +2009,7 @@ class MainActivity : ComponentActivity() {
                         val updated = if (verify.length() == 1) verify.optJSONObject(0) else null
                         val before = current.optInt("totalVisits")
                         val confirmed = result.optInt("visitCount", -1)
-                        if (updated == null || updated.optString("cardId") != current.optString("cardId") || updated.optString("createdAt") != current.optString("createdAt") || result.optString("cardId") != current.optString("cardId") || confirmed != count || result.optInt("totalVisits", -1) != before + count || updated.optInt("totalVisits") < before + count) {
+                        if (updated == null || updated.optString("cardId") != current.optString("cardId") || updated.optString("createdAt") != current.optString("createdAt") || result.optString("cardId") != current.optString("cardId") || confirmed != count || result.optString("createdAt") != current.optString("createdAt") || result.optInt("transactionTotalVisits", result.optInt("totalVisits", -1)) != before + count || updated.optInt("totalVisits") < before + count) {
                             feedback = "Máy chủ chưa xác nhận lượt tăng. Kiểm tra trên website trước khi thử lại."
                         } else {
                             card = updated
