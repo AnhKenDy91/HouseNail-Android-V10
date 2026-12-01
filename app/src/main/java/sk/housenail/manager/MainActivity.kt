@@ -1905,6 +1905,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // Display-only contact: cardId remains the stable mutation/QR identifier.
+    private fun memberContactPhone(card: JSONObject): String? =
+        listOf("contactPhone", "profilePhone", "cardId").map { card.optString(it, "") }
+            .firstOrNull { Regex("[0-9]{8,15}").matches(it) }
+
+    private fun memberContactText(card: JSONObject): String {
+        val number = memberContactPhone(card) ?: return "Chưa có số điện thoại"
+        return number + if (card.opt("contactPhoneVerified") == false) " · Chưa xác minh" else ""
+    }
+
     @Composable
     private fun MemberCard(p: Palette, m: JSONObject) {
         VIPPanel(p, Modifier.clickable { selectedMember = m.optString("cardId") }) {
@@ -1917,7 +1927,7 @@ class MainActivity : ComponentActivity() {
                         Text(m.optString("name", "Khách hàng"), fontWeight = FontWeight.SemiBold, color = p.ink, modifier = Modifier.weight(1f))
                         Text(tierTitle(effectiveTier(m)).uppercase(), fontSize = 9.sp, fontWeight = FontWeight.Bold, color = p.accent)
                     }
-                    Text(m.optString("cardId"), fontSize = 12.sp, color = p.secondary)
+                    Text(memberContactText(m), fontSize = 12.sp, color = p.secondary)
                     Row {
                         Text("Hành trình thưởng", fontSize = 12.sp, color = p.ink)
                         Spacer(Modifier.weight(1f))
@@ -1994,17 +2004,18 @@ class MainActivity : ComponentActivity() {
                         confirmDuplicate = result
                     } else {
                         val verify = withContext(Dispatchers.IO) {
-                            api.callArray("adminLoyaltyFind", JSONArray().put(phone))
+                            api.callArray("adminLoyaltyFind", JSONArray().put(current.optString("cardId")))
                         }
-                        val updated = verify.optJSONObject(0)
+                        val updated = if (verify.length() == 1) verify.optJSONObject(0) else null
                         val before = current.optInt("totalVisits")
-                        if (updated == null || updated.optInt("totalVisits") < before + count) {
+                        val confirmed = result.optInt("visitCount", -1)
+                        if (updated == null || updated.optString("cardId") != current.optString("cardId") || updated.optString("createdAt") != current.optString("createdAt") || result.optString("cardId") != current.optString("cardId") || confirmed != count || result.optInt("totalVisits", -1) != before + count || updated.optInt("totalVisits") < before + count) {
                             feedback = "Máy chủ chưa xác nhận lượt tăng. Kiểm tra trên website trước khi thử lại."
                         } else {
                             card = updated
                             memberRefresh++
                             count = 1
-                            feedback = "Đã cập nhật tiến độ " + updated.optInt("cycleVisits") + "/6."
+                            feedback = "Đã cộng $confirmed lượt. Tiến độ hiện tại " + updated.optInt("cycleVisits") + "/6."
                         }
                     }
                 } catch (e: Exception) {
@@ -3719,8 +3730,8 @@ class MainActivity : ComponentActivity() {
                     Text("THÀNH VIÊN",color=gold,letterSpacing=2.sp,fontSize=9.sp)
                     Text(card.optString("name","Khách hàng"),color=Color.White,
                         fontSize=23.sp,fontFamily=FontFamily.Serif,fontWeight=FontWeight.Medium)
-                    Text("MÃ THẺ",color=gold,letterSpacing=2.sp,fontSize=9.sp)
-                    Text(cardId,color=Color.White.copy(alpha=.85f),fontSize=12.sp,maxLines=2)
+                    Text("SỐ ĐIỆN THOẠI",color=gold,letterSpacing=2.sp,fontSize=9.sp)
+                    Text(memberContactText(card),color=Color.White.copy(alpha=.85f),fontSize=12.sp,maxLines=2)
                     if (issueDate != null) Text("Ngày giờ cấp thẻ: " + issueDate,
                         color = Color.White.copy(alpha = .75f), fontSize = 11.sp)
                 }
