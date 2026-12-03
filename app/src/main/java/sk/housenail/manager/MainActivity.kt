@@ -120,6 +120,9 @@ class MainActivity : ComponentActivity() {
     private var reportPeriod by mutableStateOf("Tháng")
     private var reportAnchor by mutableStateOf(LocalDate.now(zone))
     private var reportRows by mutableStateOf<List<JSONObject>>(emptyList())
+    private var reportGeneration = 0
+    private var insightGeneration = 0
+    private var reportRange: Pair<String, LocalDate>? = null
     private var reportBusy by mutableStateOf(false)
     private var reportError by mutableStateOf("")
     private var reportSelected by mutableStateOf<String?>(null)
@@ -275,9 +278,9 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             } catch (_: ApiClient.AuthException) {
-                withContext(Dispatchers.Main) { openLogin() }
+                withContext(Dispatchers.Main) { if (generation == bookingLoadGeneration && authenticated) openLogin() }
             } catch (e: Exception) {
-                withContext(Dispatchers.Main) { toast(e.message ?: "Không tải được lịch.") }
+                withContext(Dispatchers.Main) { if (generation == bookingLoadGeneration) toast(e.message ?: "Không tải được lịch.") }
             } finally {
                 withContext(Dispatchers.Main) { if (generation == bookingLoadGeneration) loading = false }
             }
@@ -397,6 +400,15 @@ class MainActivity : ComponentActivity() {
     private fun openLogin() {
         authenticated = false
         bookingLoadGeneration++
+        reportGeneration++
+        insightGeneration++
+        reportRange = null
+        reportRows = emptyList()
+        insightRows = emptyList()
+        reportBusy = false
+        insightBusy = false
+        reportError = ""
+        insightError = ""
         memberRequest++
         memberLoading = false
         bookings = emptyList()
@@ -1367,12 +1379,18 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun BookingDetail(p: Palette, b: JSONObject) {
-        var confirmCancel by remember(b.optString("id")) { mutableStateOf(false) }
-        var confirmOutcome by remember(b.optString("id")) { mutableStateOf(false) }
-        var confirmComplete by remember(b.optString("id")) { mutableStateOf(false) }
-        var confirmBookingReward by remember(b.optString("id")) { mutableStateOf(false) }
-        var confirmUndoAttendance by remember(b.optString("id")) { mutableStateOf(false) }
-        var updating by remember(b.optString("id")) { mutableStateOf(false) }
+        val id = b.optString("id")
+        val version = b.optInt("version", -1)
+        val revision = b.optInt("operationRevision", 0)
+        val guarded = b.optBoolean("supportsTransactionGuards") && version >= 0
+        val receipt = listOf(b.optString("status"), b.optString("completedAt"), b.optString("outcomeAt"), b.optString("attendanceOutcome"))
+        var rewardToken by remember(id, version, revision, receipt) { mutableStateOf<String?>(null) }
+        var confirmCancel by remember(id, version, revision, receipt) { mutableStateOf(false) }
+        var confirmOutcome by remember(id, version, revision, receipt) { mutableStateOf(false) }
+        var confirmComplete by remember(id, version, revision, receipt) { mutableStateOf(false) }
+        var confirmBookingReward by remember(id, version, revision, receipt) { mutableStateOf(false) }
+        var confirmUndoAttendance by remember(id, version, revision, receipt) { mutableStateOf(false) }
+        var updating by remember(id) { mutableStateOf(false) }
         val bookingScope = rememberCoroutineScope()
         val stage = b.optString("serviceStage", "pending")
         val date = runCatching { LocalDate.parse(b.optString("date")) }.getOrNull()
@@ -1388,7 +1406,8 @@ class MainActivity : ComponentActivity() {
             bookingScope.launch {
                 try {
                     val fields = JSONObject().put("id", b.optString("id"))
-                        .put("revision", b.optInt("operationRevision", 0)).put("stage", next)
+                        .put("revision", revision).put("stage", next)
+                    if (guarded) fields.put("expectedVersion", version)
                     val result = withContext(Dispatchers.IO) { api.call("adminOperationSave", JSONArray().put(fields)) }
                     if (result.optString("id") != b.optString("id") || result.optString("stage") != next) {
                         toast("Máy chủ chưa xác nhận trạng thái mới.")
@@ -1410,10 +1429,18 @@ class MainActivity : ComponentActivity() {
             bookingScope.launch {
                 try {
                     val options = JSONObject().put("reconcile", false).put("rewardConfirmed", reward)
+                    if (guarded) {
+                        options.put("expectedVersion", version).put("requireRewardToken", true)
+                        if (reward) options.put("rewardToken", requireNotNull(rewardToken) { "Tải lại lịch để xác nhận ưu đãi." })
+                    }
                     val result = withContext(Dispatchers.IO) {
                         api.call("adminCompleteBooking", JSONArray().put(b.optString("id")).put(options))
                     }
                     if (result.optBoolean("confirmationRequired")) {
+                        if (guarded) {
+                            rewardToken = result.optString("rewardToken").takeIf { it.matches(Regex("[a-f0-9]{64}")) }
+                            requireNotNull(rewardToken) { "Máy chủ chưa xác nhận ưu đãi. Hãy tải lại lịch." }
+                        }
                         confirmBookingReward = true
                     } else if (result.optString("id") == b.optString("id")) {
                         reloadDay()
@@ -1508,7 +1535,9 @@ class MainActivity : ComponentActivity() {
             text = { Text("Máy chủ sẽ kiểm tra lịch và lượt tích điểm liên quan trước khi hoàn tác.") },
             confirmButton = { TextButton(onClick = {
                 confirmUndoAttendance = false
-                mutate("adminUndoAttendance", JSONArray().put(b.optString("id")), "Đã hoàn tác xác nhận đã đến.")
+                val args = JSONArray().put(id)
+                if (guarded) args.put(JSONObject().put("version", version).put("completedAt", b.getString("completedAt")))
+                mutate("adminUndoAttendance", args, "Đã hoàn tác xác nhận đã đến.")
             }) { Text("Hoàn tác") } },
             dismissButton = { TextButton(onClick = { confirmUndoAttendance = false }) { Text("Quay lại") } }
         )
@@ -1546,7 +1575,9 @@ class MainActivity : ComponentActivity() {
             text={Text(if(b.noShow()) "Bỏ đánh dấu không đến cho lịch này?" else "Xác nhận khách không đến sau giờ hẹn?")},
             confirmButton={TextButton(onClick={
                 confirmOutcome=false
-                mutate("adminSetBookingOutcome",JSONArray().put(b.optString("id")).put(if(b.noShow()) JSONObject.NULL else "no_show"),"Đã cập nhật trạng thái khách.")
+                val args = JSONArray().put(id).put(if (b.noShow()) JSONObject.NULL else "no_show")
+                if (guarded) args.put(JSONObject().put("version", version).put("outcomeAt", b.opt("outcomeAt") ?: JSONObject.NULL))
+                mutate("adminSetBookingOutcome",args,"Đã cập nhật trạng thái khách.")
             }){Text("Xác nhận")}},
             dismissButton={TextButton(onClick={confirmOutcome=false}){Text("Đóng")}})
     }
@@ -2175,6 +2206,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun loadReport(period: String, anchor: LocalDate) {
+        val generation = ++reportGeneration
+        val range = period to anchor
+        if (range != reportRange) reportRows = emptyList()
+        reportRange = range
         reportBusy = true
         reportError = ""
         val start = when(period) {
@@ -2192,15 +2227,16 @@ class MainActivity : ComponentActivity() {
                 val arr = api.callArray("adminList",JSONArray().put(start.format(dayFmt)).put(end.format(dayFmt)))
                 val data = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
                 withContext(Dispatchers.Main) {
-                    if (reportPeriod == period && reportAnchor == anchor) reportRows = data
+                    if (generation == reportGeneration && authenticated && reportPeriod == period && reportAnchor == anchor) reportRows = data
                 }
             } catch (e: Exception) {
-                withContext(Dispatchers.Main) { reportError = e.message ?: "Không tải được báo cáo." }
-            } finally { withContext(Dispatchers.Main) { reportBusy = false } }
+                withContext(Dispatchers.Main) { if (generation == reportGeneration) reportError = e.message ?: "Không tải được báo cáo." }
+            } finally { withContext(Dispatchers.Main) { if (generation == reportGeneration) reportBusy = false } }
         }
     }
 
     private fun loadInsights() {
+        val generation = ++insightGeneration
         insightBusy = true
         insightError = ""
         val end = LocalDate.now(zone)
@@ -2209,10 +2245,10 @@ class MainActivity : ComponentActivity() {
             try {
                 val arr = api.callArray("adminList",JSONArray().put(start.format(dayFmt)).put(end.format(dayFmt)))
                 val data = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
-                withContext(Dispatchers.Main) { insightRows = data }
+                withContext(Dispatchers.Main) { if (generation == insightGeneration && authenticated) insightRows = data }
             } catch (e: Exception) {
-                withContext(Dispatchers.Main) { insightError = e.message ?: "Không tải được báo cáo." }
-            } finally { withContext(Dispatchers.Main) { insightBusy = false } }
+                withContext(Dispatchers.Main) { if (generation == insightGeneration) insightError = e.message ?: "Không tải được báo cáo." }
+            } finally { withContext(Dispatchers.Main) { if (generation == insightGeneration) insightBusy = false } }
         }
     }
 
