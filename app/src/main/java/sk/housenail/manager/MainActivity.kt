@@ -2000,7 +2000,8 @@ class MainActivity : ComponentActivity() {
         var count by remember(phone) { mutableIntStateOf(1) }
         var lockReason by remember(phone) { mutableStateOf("") }
         var confirmReward by remember(phone) { mutableStateOf(false) }
-        var confirmDelete by remember(phone) { mutableStateOf(false) }
+        var confirmDelete by remember(phone) { mutableStateOf<JSONObject?>(null) }
+        var deleteReason by remember(phone) { mutableStateOf("") }
         var confirmLock by remember(phone) { mutableStateOf(false) }
         var confirmDuplicate by remember(phone) { mutableStateOf<JSONObject?>(null) }
         var bookingChoices by remember(phone) { mutableStateOf<List<JSONObject>>(emptyList()) }
@@ -2034,7 +2035,12 @@ class MainActivity : ComponentActivity() {
 
         fun addVisit(reward: Boolean, additionalBookingID: String? = null, selectedBookingID: String? = null) {
             val current = card ?: return
-            if (busy) return
+            if (busy || actionLoading) return
+            val issuance = current.optString("createdAt", "")
+            if (issuance.isBlank() || issuance == "null") {
+                feedback = "Thiếu thông tin phát hành thẻ. Hãy tải lại thẻ trước khi tích điểm."
+                return
+            }
             busy = true
             feedback = ""
             scope.launch {
@@ -2043,6 +2049,7 @@ class MainActivity : ComponentActivity() {
                         .put(additionalBookingID != null)
                         .put(additionalBookingID ?: selectedBookingID ?: "")
                         .put(current.optInt("totalVisits"))
+                        .put(issuance)
                     val result = withContext(Dispatchers.IO) { api.call("adminLoyaltyAddVisit", args) }
                     if (result.optBoolean("bookingSelectionRequired")) {
                         val choices = result.optJSONArray("choices") ?: JSONArray()
@@ -2163,8 +2170,12 @@ class MainActivity : ComponentActivity() {
                             enabled=!busy&&(c.optString("lockStatus")=="locked"||lockReason.trim().isNotEmpty())) {
                             Text(if(c.optString("lockStatus")=="locked")"Mở khóa thẻ" else "Khóa thẻ")
                         }
-                        TextButton(onClick={confirmDelete=true},modifier=Modifier.fillMaxWidth(),
-                            enabled=!busy) {
+                        TextButton(onClick={
+                            deleteReason = ""
+                            confirmDelete = JSONObject(c.toString())
+                        },modifier=Modifier.fillMaxWidth(),
+                            enabled=!busy && !actionLoading && c.has("totalVisits") &&
+                                c.optString("createdAt", "").let { it.isNotBlank() && it != "null" }) {
                             Text("Hủy thẻ",color=MaterialTheme.colorScheme.error)
                         }
                     }
@@ -2211,15 +2222,33 @@ class MainActivity : ComponentActivity() {
                     if(isLocked)"Đã mở khóa thẻ." else "Đã khóa thẻ.")
             }){Text("Xác nhận")}},
             dismissButton={TextButton(onClick={confirmLock=false}){Text("Không")}})
-        if(confirmDelete) AlertDialog(onDismissRequest={confirmDelete=false},
-            title={Text("Hủy thẻ vĩnh viễn?")},
-            text={Text("Hủy thẻ của " + (card?.optString("name") ?: "khách") +
-                " sẽ xóa tiến độ tích điểm. Lịch hẹn và lịch sử không đến vẫn được giữ.")},
-            confirmButton={TextButton(onClick={
-                confirmDelete=false
-                mutateMember("adminLoyaltyDeleteCard",JSONArray().put(card?.optString("cardId") ?: phone),"Đã hủy thẻ.",true)
-            }){Text("Hủy thẻ vĩnh viễn",color=MaterialTheme.colorScheme.error)}},
-            dismissButton={TextButton(onClick={confirmDelete=false}){Text("Không")}})
+        confirmDelete?.let { snapshot ->
+            val cardId = snapshot.optString("cardId", "")
+            val issuance = snapshot.optString("createdAt", "")
+            val total = snapshot.optInt("totalVisits", -1)
+            val reason = deleteReason.trim()
+            val valid = cardId.isNotBlank() && issuance.isNotBlank() && issuance != "null" &&
+                total >= 0 && reason.isNotEmpty() && reason.length <= 500
+            AlertDialog(onDismissRequest={confirmDelete=null; deleteReason=""}, 
+                title={Text("Hủy thẻ vĩnh viễn?")},
+                text={Column {
+                    Text("Hủy thẻ của " + snapshot.optString("name", "khách") +
+                        " sẽ xóa tiến độ tích điểm. Lịch hẹn và lịch sử không đến vẫn được giữ.")
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(deleteReason, { if(it.length <= 500) deleteReason=it },
+                        label={Text("Lý do hủy thẻ (bắt buộc)")},
+                        modifier=Modifier.fillMaxWidth(), maxLines=4)
+                }},
+                confirmButton={TextButton(enabled=valid && !busy && !actionLoading,onClick={
+                    val payload = JSONObject().put("cardId", cardId).put("createdAt", issuance)
+                        .put("totalVisits", total).put("reason", reason)
+                    confirmDelete=null
+                    deleteReason=""
+                    mutateMember("adminLoyaltyDeleteCard", JSONArray().put(cardId).put(payload),
+                        "Đã hủy thẻ.", true)
+                }){Text("Hủy thẻ vĩnh viễn",color=MaterialTheme.colorScheme.error)}},
+                dismissButton={TextButton(onClick={confirmDelete=null; deleteReason=""}){Text("Không")}})
+        }
     }
 
     private fun loadReport(period: String, anchor: LocalDate) {
