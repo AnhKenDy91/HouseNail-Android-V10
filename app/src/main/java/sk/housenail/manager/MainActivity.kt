@@ -781,8 +781,8 @@ class MainActivity : ComponentActivity() {
         @Composable
     private fun Dashboard(p: Palette) {
         val active = bookings.filter { !it.cancelled() }
-        val waiting = active.filter { !it.completed() && !it.noShow() }
-        val completed = active.count { it.completed() && !it.noShow() }
+        val waiting = active.filter { matchesCalendarFilter(it, "Cần phục vụ") }
+        val completed = active.count { matchesCalendarFilter(it, "Hoàn thành") }
         val noShows = active.count { it.noShow() }
         val upcoming = waiting.filter {
             selectedDay != LocalDate.now(zone) || runCatching { LocalTime.parse(it.optString("endTime")) > LocalTime.now(zone) }.getOrDefault(false)
@@ -804,7 +804,7 @@ class MainActivity : ComponentActivity() {
                 SectionTitle(p, "Hôm nay tại HouseNail", "Chạm vào từng ô để mở đúng danh sách")
                 Spacer(Modifier.height(13.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(11.dp)) {
-                    MetricTile(p, "Tổng lịch hẹn", bookings.size, Icons.Default.CalendarMonth, p.accent, Modifier.weight(1f)) { bookingFilter = "Tất cả"; tab = 1 }
+                    MetricTile(p, "Lịch chưa hủy", active.size, Icons.Default.CalendarMonth, p.accent, Modifier.weight(1f)) { bookingFilter = "Tất cả"; tab = 1 }
                     MetricTile(p, "Cần phục vụ", waiting.size, Icons.Default.Schedule, p.accent, Modifier.weight(1f)) { bookingFilter = "Cần phục vụ"; tab = 1 }
                 }
                 Spacer(Modifier.height(11.dp))
@@ -1241,22 +1241,12 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun Appointments(p: Palette) {
         val filtered = bookings.filter { b ->
-            val ok = when (bookingFilter) {
-                "Cần phục vụ" -> !b.cancelled() && !b.completed() && !b.noShow()
-                "Đang chờ" -> !b.cancelled() && !b.completed() && !b.noShow() &&
-                    b.optString("serviceStage", "pending") == "pending"
-                "Đã đến" -> !b.cancelled() && !b.completed() && !b.noShow() && b.optString("serviceStage") == "arrived"
-                "Đang làm" -> !b.cancelled() && !b.completed() && !b.noShow() && b.optString("serviceStage") == "serving"
-                "Hoàn thành" -> !b.cancelled() && b.completed() && !b.noShow()
-                "Không đến" -> !b.cancelled() && b.noShow()
-                "Đã hủy" -> b.cancelled()
-                else -> true
-            }
+            val ok = matchesCalendarFilter(b, bookingFilter)
             val hay = listOf(b.optString("name"), b.optString("phone"), b.optString("service")).joinToString(" ").lowercase()
             ok && (bookingSearch.isBlank() || hay.contains(bookingSearch.lowercase()))
         }.sortedWith(compareBy<JSONObject> { it.optString("time") }.thenBy { displayName(it) }.thenBy { it.optString("id") })
-        val names = if (staffAccount) listOf("Cần phục vụ", "Đang chờ", "Đã đến", "Đang làm", "Hoàn thành", "Không đến", "Đã hủy", "Tất cả")
-            else listOf("Cần phục vụ", "Đang chờ", "Đã đến", "Đang làm", "Hoàn thành", "Không đến", "Đã hủy", "Tất cả")
+        val names = if (staffAccount) listOf("Cần phục vụ", "Đang chờ", "Đã đến", "Đang làm", "Hoàn thành", "Không đến", "Đã hủy", "Tất cả", "Cần kiểm tra")
+            else listOf("Cần phục vụ", "Đang chờ", "Đã đến", "Đang làm", "Hoàn thành", "Không đến", "Đã hủy", "Tất cả", "Cần kiểm tra")
         LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)) {
             item {
@@ -1310,16 +1300,7 @@ class MainActivity : ComponentActivity() {
                 Spacer(Modifier.height(10.dp))
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     names.forEach { name ->
-                        val count = when(name) {
-                            "Cần phục vụ" -> bookings.count { !it.cancelled() && !it.completed() && !it.noShow() }
-                            "Đang chờ" -> bookings.count { !it.cancelled() && !it.completed() && !it.noShow() && it.optString("serviceStage", "pending") == "pending" }
-                            "Đã đến" -> bookings.count { !it.cancelled() && !it.completed() && !it.noShow() && it.optString("serviceStage") == "arrived" }
-                            "Đang làm" -> bookings.count { !it.cancelled() && !it.completed() && !it.noShow() && it.optString("serviceStage") == "serving" }
-                            "Hoàn thành" -> bookings.count { !it.cancelled() && it.completed() && !it.noShow() }
-                            "Không đến" -> bookings.count { !it.cancelled() && it.noShow() }
-                            "Đã hủy" -> bookings.count { it.cancelled() }
-                            else -> bookings.size
-                        }
+                        val count = bookings.count { matchesCalendarFilter(it, name) }
                         val selected = bookingFilter == name
                         Row(Modifier.clip(CircleShape).background(if(selected) p.accent else p.surface)
                             .border(.8.dp, p.border, CircleShape).clickable { bookingFilter=name }
@@ -1683,7 +1664,7 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun StaffHome(p: Palette) {
-        val open = bookings.filter { !it.cancelled() && !it.completed() && !it.noShow() }
+        val open = bookings.filter { matchesCalendarFilter(it, "Cần phục vụ") }
             .sortedWith(compareBy<JSONObject> { it.optString("time") }.thenBy { it.optString("id") })
         LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(15.dp)) {
@@ -4033,11 +4014,25 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
-    private fun bookingCategory(b: JSONObject): String = when {
-        b.cancelled() -> "Đã hủy"
-        b.noShow() -> "Không đến"
-        b.completed() -> "Hoàn thành"
-        else -> "Cần phục vụ"
+    private fun bookingCategory(b: JSONObject): String {
+        if (b.cancelled()) return "Đã hủy"
+        if (b.noShow()) return "Không đến"
+        if (b.completed() || b.optString("completedAt").let { it.isNotBlank() && it != "null" }) return "Hoàn thành"
+        val status = b.optString("status").lowercase()
+        if (status !in listOf("active", "pending", "arrived", "serving")) return "Cần kiểm tra"
+        return when (b.optString("serviceStage", status)) {
+            "arrived" -> "Đã đến"
+            "serving" -> "Đang làm"
+            else -> "Đang chờ"
+        }
+    }
+    private fun matchesCalendarFilter(b: JSONObject, filter: String): Boolean {
+        val category = bookingCategory(b)
+        return when (filter) {
+            "Tất cả", "Lịch chưa hủy" -> category != "Đã hủy"
+            "Cần phục vụ" -> category in listOf("Đang chờ", "Đã đến", "Đang làm")
+            else -> category == filter
+        }
     }
     private fun bookingSourceLabel(b: JSONObject): String = when (b.optString("bookingSource").lowercase()) {
         "phone" -> "Điện thoại"
@@ -4047,9 +4042,9 @@ class MainActivity : ComponentActivity() {
         "admin", "staff" -> "Admin / nhân viên"
         else -> "Nguồn chưa rõ"
     }
-    private fun JSONObject.cancelled() = optString("status") == "cancelled"
+    private fun JSONObject.cancelled() = optString("status").lowercase() in listOf("cancelled", "canceled")
     private fun JSONObject.completed() = optString("status") == "completed"
-    private fun JSONObject.noShow() = optString("attendanceOutcome") == "no_show"
+    private fun JSONObject.noShow() = optString("attendanceOutcome") == "no_show" || optString("status") == "no_show"
     private fun displayName(b: JSONObject) = b.optString("name").trim().ifBlank { "Khách hàng" }
 
     private fun durationMinutes(b: JSONObject): Int = try {
