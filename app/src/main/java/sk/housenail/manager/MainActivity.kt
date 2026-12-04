@@ -2263,17 +2263,19 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun reportFilter(name: String, rows: List<JSONObject>, insight: Boolean): List<JSONObject> {
-        val complete = rows.filter { it.completed() && !it.cancelled() && !it.noShow() }
+        val uniqueRows = rows.distinctBy { it.optString("id") }
+        val complete = uniqueRows.filter { it.completed() && !it.cancelled() && !it.noShow() }
         val phoneGroups = complete.mapNotNull { b ->
             normalizePhone(b.optString("phone"))?.let { it to b }
         }.groupBy({it.first},{it.second})
         return when(name) {
-            "Tổng lịch" -> rows
+            "Tổng lịch" -> uniqueRows
             "Hoàn thành","Lượt hoàn thành" -> complete
-            "Đã hủy" -> rows.filter { it.cancelled() }
-            "Không đến" -> rows.filter { it.noShow() && !it.cancelled() }
-            "Chưa hoàn thành" -> rows.filter { !it.completed() && !it.cancelled() && !it.noShow() }
+            "Đã hủy" -> uniqueRows.filter { it.cancelled() }
+            "Không đến" -> uniqueRows.filter { it.noShow() && !it.cancelled() }
+            "Chưa hoàn thành" -> uniqueRows.filter { !it.completed() && !it.cancelled() && !it.noShow() }
             "Khách duy nhất" -> phoneGroups.values.mapNotNull { it.firstOrNull() }
+            "Khách quay lại" -> phoneGroups.values.filter { it.size >= 2 }.mapNotNull { group -> group.maxByOrNull { it.optString("date") + it.optString("time") } }
             "Lượt khách quay lại" -> complete.filter {
                 val phone = normalizePhone(it.optString("phone"))
                 phone != null && (phoneGroups[phone]?.size ?: 0) >= 2
@@ -2399,7 +2401,7 @@ class MainActivity : ComponentActivity() {
     private fun Insights(p: Palette) {
         LaunchedEffect(insightRefresh){loadInsights()}
         val completed=reportFilter("Hoàn thành",insightRows,true)
-        val categories=listOf("Lượt hoàn thành","Không đến","Lượt khách quay lại","Khách vắng 30+ ngày")
+        val categories=listOf("Lượt hoàn thành","Không đến","Khách quay lại","Lượt khách quay lại","Khách vắng 30+ ngày")
         LazyColumn(contentPadding=PaddingValues(16.dp),verticalArrangement=Arrangement.spacedBy(18.dp)) {
             if(insightSelected!=null) {
                 items(reportFilter(insightSelected!!,insightRows,true),key={it.optString("id")}){BookingCard(p,it)}
@@ -2419,7 +2421,7 @@ class MainActivity : ComponentActivity() {
                 item {
                     SectionTitle(p,"Dịch vụ được sử dụng nhiều")
                     VIPPanel(p){ServiceBreakdown(p,completed)}
-                    Text("Khách quay lại được xác định bằng số điện thoại có ít nhất 2 lịch hoàn thành trong 90 ngày. Khách vắng 30+ ngày chỉ tính trong phạm vi dữ liệu 90 ngày.",
+                    Text("Khách quay lại là số khách riêng biệt có ít nhất 2 lịch hoàn thành trong 90 ngày; lượt khách quay lại là tổng số lịch hoàn thành của nhóm khách này. Khách vắng 30+ ngày chỉ tính trong phạm vi dữ liệu 90 ngày.",
                         fontSize=12.sp,color=p.secondary)
                 }
             }
