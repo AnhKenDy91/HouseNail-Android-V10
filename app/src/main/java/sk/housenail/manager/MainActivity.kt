@@ -221,8 +221,13 @@ class MainActivity : ComponentActivity() {
                             catch (_: Exception) { /* Retry on the next scan. */ }
                         }
                     }
-                    if (authenticated && !staffAccount && HouseNailTodayWidget.installed(this@MainActivity)) {
-                        refreshWidgetToday()
+                    // Refresh the visible day for every authenticated account, regardless of widgets.
+                    if (authenticated && deviceUnlocked) {
+                        reloadDay(background = true)
+                        if (!staffAccount && selectedDay != LocalDate.now(zone) &&
+                            HouseNailTodayWidget.installed(this@MainActivity)) {
+                            refreshWidgetToday()
+                        }
                     }
                     delay(45_000L)
                 }
@@ -285,7 +290,9 @@ class MainActivity : ComponentActivity() {
             } catch (_: ApiClient.AuthException) {
                 withContext(Dispatchers.Main) { if (generation == bookingLoadGeneration && authenticated) openLogin() }
             } catch (e: Exception) {
-                withContext(Dispatchers.Main) { if (generation == bookingLoadGeneration) toast(e.message ?: "Không tải được lịch.") }
+                withContext(Dispatchers.Main) {
+                    if (generation == bookingLoadGeneration && !background) toast(e.message ?: "Không tải được lịch.")
+                }
             } finally {
                 withContext(Dispatchers.Main) { if (generation == bookingLoadGeneration) {
                     dayRequestActive = false
@@ -2250,7 +2257,7 @@ class MainActivity : ComponentActivity() {
         insightBusy = true
         insightError = ""
         val end = LocalDate.now(zone)
-        val start = end.minusDays(90)
+        val start = end.minusDays(89) // Both dates are inclusive: exactly 90 calendar days.
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val arr = api.callArray("adminList",JSONArray().put(start.format(dayFmt)).put(end.format(dayFmt)))
@@ -2343,7 +2350,7 @@ class MainActivity : ComponentActivity() {
                         .background(p.surface).padding(6.dp),
                         horizontalArrangement=Arrangement.spacedBy(5.dp)) {
                         listOf("Tuần","Tháng","Năm").forEach{ name ->
-                            Text(name,color=if(name==reportPeriod)Color.White else p.ink,
+                            Text(name,color=if(name==reportPeriod) (if(themeName=="mint") Color.White else Color.Black) else p.ink,
                                 textAlign=TextAlign.Center,fontSize=13.sp,
                                 modifier=Modifier.weight(1f).clip(RoundedCornerShape(10.dp))
                                     .background(if(name==reportPeriod)p.accent else p.surface)
@@ -2967,7 +2974,7 @@ class MainActivity : ComponentActivity() {
         var saving by remember { mutableStateOf<String?>(null) }
         var error by remember { mutableStateOf<String?>(null) }
         var refresh by remember { mutableIntStateOf(0) }
-        var pending by remember { mutableStateOf<Pair<String,String>?>(null) }
+        var pending by remember { mutableStateOf<Triple<String,String,JSONObject>?>(null) }
         val statuses = listOf("waiting" to "Đang chờ","contacted" to "Đã liên hệ",
             "booked" to "Đã đặt lịch","closed" to "Đã đóng")
         LaunchedEffect(refresh) {
@@ -2983,7 +2990,7 @@ class MainActivity : ComponentActivity() {
             finally { busy=false }
         }
         if(pending!=null) {
-            val (id,next)=pending!!
+            val (id,next,expected)=pending!!
             AlertDialog(onDismissRequest={pending=null},
                 title={Text("Xác nhận cập nhật")},
                 text={Text("Thay đổi trạng thái yêu cầu trên website thành " +
@@ -2994,7 +3001,7 @@ class MainActivity : ComponentActivity() {
                     lifecycleScope.launch {
                         try {
                             withContext(Dispatchers.IO) {
-                                api.call("adminWaitlistUpdate",JSONArray().put(id).put(next))
+                                api.call("adminWaitlistUpdate",JSONArray().put(id).put(next).put(expected))
                             }
                             refresh++
                         } catch (_: ApiClient.AuthException) { openLogin() }
@@ -3038,8 +3045,15 @@ class MainActivity : ComponentActivity() {
                             FilterChip(selected=current==code,
                                 enabled=saving==null && !busy,
                                 onClick={
-                                    if(current!=code && request.optString("id").isNotBlank())
-                                        pending=request.optString("id") to code
+                                    val updatedAt = request.optString("updatedAt", "")
+                                    if (current != code && request.optString("id").isNotBlank()) {
+                                        if (updatedAt.isBlank() || updatedAt == "null") {
+                                            error = "Hãy tải lại danh sách chờ trước khi sửa."
+                                        } else {
+                                            pending = Triple(request.optString("id"), code,
+                                                JSONObject().put("status", current).put("updatedAt", updatedAt))
+                                        }
+                                    }
                                 },label={Text(label)})
                         }
                     }
