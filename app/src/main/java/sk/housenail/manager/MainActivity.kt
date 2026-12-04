@@ -96,7 +96,10 @@ class MainActivity : ComponentActivity() {
     private var deviceUnlocked by mutableStateOf(true)
     private var authenticating = false
     private var pendingDeviceUnlock: (() -> Unit)? = null
-    private var loading by mutableStateOf(false)
+    private var actionLoading by mutableStateOf(false)
+    private var dayLoading by mutableStateOf(false)
+    private var dayRequestActive = false
+    private val loading get() = actionLoading || dayLoading
     private var tab by mutableIntStateOf(0)
     private var selectedDay by mutableStateOf(LocalDate.now(zone))
     private var bookings by mutableStateOf<List<JSONObject>>(emptyList())
@@ -228,7 +231,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun verifySession() {
-        loading = true
+        actionLoading = true
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val role = api.verifyOwnerSession()
@@ -248,13 +251,15 @@ class MainActivity : ComponentActivity() {
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) { toast(e.message ?: "Không kết nối được máy chủ.") }
             } finally {
-                withContext(Dispatchers.Main) { loading = false }
+                withContext(Dispatchers.Main) { actionLoading = false }
             }
         }
     }
 
-    private fun reloadDay() {
-        loading = true
+    private fun reloadDay(background: Boolean = false) {
+        if (background && (dayRequestActive || actionLoading)) return
+        dayRequestActive = true
+        dayLoading = !background
         val day = selectedDay.format(dayFmt)
         val generation = ++bookingLoadGeneration
         lifecycleScope.launch(Dispatchers.IO) {
@@ -282,7 +287,10 @@ class MainActivity : ComponentActivity() {
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) { if (generation == bookingLoadGeneration) toast(e.message ?: "Không tải được lịch.") }
             } finally {
-                withContext(Dispatchers.Main) { if (generation == bookingLoadGeneration) loading = false }
+                withContext(Dispatchers.Main) { if (generation == bookingLoadGeneration) {
+                    dayRequestActive = false
+                    dayLoading = false
+                } }
             }
         }
     }
@@ -290,7 +298,7 @@ class MainActivity : ComponentActivity() {
     private suspend fun refreshWidgetToday() {
         val today = LocalDate.now(zone)
         if (selectedDay == today) {
-            reloadDay()
+            reloadDay(background = true)
             return
         }
         val generation = bookingLoadGeneration
@@ -356,7 +364,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun mutateMember(action: String, args: JSONArray, success: String, returnToList: Boolean = false) {
-        loading = true
+        actionLoading = true
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 api.call(action, args)
@@ -372,13 +380,13 @@ class MainActivity : ComponentActivity() {
                         " Kiểm tra lại trên website trước khi thử lại.")
                 }
             } finally {
-                withContext(Dispatchers.Main) { loading = false }
+                withContext(Dispatchers.Main) { actionLoading = false }
             }
         }
     }
 
     private fun mutate(action: String, args: JSONArray, success: String) {
-        loading = true
+        actionLoading = true
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 api.call(action, args)
@@ -392,13 +400,15 @@ class MainActivity : ComponentActivity() {
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) { toast(e.message ?: "Chưa hoàn tất.") }
             } finally {
-                withContext(Dispatchers.Main) { loading = false }
+                withContext(Dispatchers.Main) { actionLoading = false }
             }
         }
     }
 
     private fun openLogin() {
         authenticated = false
+        dayLoading = false
+        dayRequestActive = false
         bookingLoadGeneration++
         reportGeneration++
         insightGeneration++
@@ -3794,7 +3804,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun logout() {
-        loading = true
+        actionLoading = true
         lifecycleScope.launch(Dispatchers.IO) {
             BookingAlerts.unregisterBeforeLogout(this@MainActivity)
             api.logoutOwnerSession()
@@ -3802,7 +3812,7 @@ class MainActivity : ComponentActivity() {
                 android.webkit.CookieManager.getInstance().flush()
                 runOnUiThread {
                     authenticated = false
-                    loading = false
+                    actionLoading = false
                     openLogin()
                 }
             }
