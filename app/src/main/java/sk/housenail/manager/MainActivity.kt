@@ -123,6 +123,8 @@ class MainActivity : ComponentActivity() {
     private var reportPeriod by mutableStateOf("Tháng")
     private var reportAnchor by mutableStateOf(LocalDate.now(zone))
     private var reportRows by mutableStateOf<List<JSONObject>>(emptyList())
+    private var reportVisits by mutableStateOf<ServiceVisitSummary?>(null)
+    private var reportVisitError by mutableStateOf("")
     private var reportGeneration = 0
     private var insightGeneration = 0
     private var reportRange: Pair<String, LocalDate>? = null
@@ -131,6 +133,8 @@ class MainActivity : ComponentActivity() {
     private var reportSelected by mutableStateOf<String?>(null)
     private var reportRefresh by mutableIntStateOf(0)
     private var insightRows by mutableStateOf<List<JSONObject>>(emptyList())
+    private var insightVisits by mutableStateOf<ServiceVisitSummary?>(null)
+    private var insightVisitError by mutableStateOf("")
     private var insightBusy by mutableStateOf(false)
     private var insightError by mutableStateOf("")
     private var insightSelected by mutableStateOf<String?>(null)
@@ -440,6 +444,10 @@ class MainActivity : ComponentActivity() {
         reportRange = null
         reportRows = emptyList()
         insightRows = emptyList()
+        reportVisits = null
+        insightVisits = null
+        reportVisitError = ""
+        insightVisitError = ""
         reportBusy = false
         insightBusy = false
         reportError = ""
@@ -2278,6 +2286,55 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private data class ServiceVisitSummary(
+        val total: Int, val viaBooking: Int, val direct: Int, val points: Int,
+        val repeatCustomers: Int, val knownPeople: Int?, val unknownPeopleVisits: Int?
+    )
+
+    // Keep booking-only statistics distinct from the authoritative service-visit ledger.
+    // Never substitute zero walk-ins or points when the ledger cannot be loaded.
+    private fun loadServiceVisitSummary(from: String, to: String, bookings: List<JSONObject>): ServiceVisitSummary {
+        val report = api.call("adminBusinessReport", JSONArray().put(from).put(to))
+        val totals = report.getJSONObject("totals")
+        val visits = report.getJSONObject("serviceVisits")
+        val items = visits.getJSONArray("items")
+        val total = visits.getInt("total")
+        val via = visits.getInt("bookingCount")
+        val direct = visits.getInt("outsideCount")
+        val points = visits.getInt("points")
+        val bookingIds = bookings.filter { it.completed() && !it.cancelled() && !it.noShow() }
+            .map { "booking:" + it.optString("id") }.toSet()
+        val visitIds = HashSet<String>()
+        val bookedVisitIds = HashSet<String>()
+        var countedPoints = 0L
+        for (i in 0 until items.length()) {
+            val item = items.getJSONObject(i)
+            val id = item.getString("id")
+            val date = item.getString("date")
+            require(id.isNotBlank() && visitIds.add(id) && date >= from && date <= to) {
+                "Dữ liệu lượt phục vụ không hợp lệ. Hãy tải lại."
+            }
+            when (item.getString("source")) {
+                "booking" -> bookedVisitIds.add(id)
+                "walkin", "recovered" -> Unit
+                else -> throw IllegalStateException("Nguồn lượt phục vụ chưa được hỗ trợ.")
+            }
+            countedPoints += item.getInt("points").toLong()
+        }
+        require(report.getString("from") == from && report.getString("to") == to &&
+            totals.getInt("bookings") == bookings.size &&
+            totals.getInt("completed") == via && total == items.length() &&
+            via == bookedVisitIds.size && direct >= 0 && total == via + direct &&
+            bookedVisitIds == bookingIds && countedPoints == points.toLong()) {
+            "Dữ liệu báo cáo đang thay đổi. Hãy tải lại."
+        }
+        val repeatPhones = visits.getJSONArray("repeatPhones")
+        val repeat = (0 until repeatPhones.length()).map { repeatPhones.getString(it) }.toSet().size
+        return ServiceVisitSummary(total, via, direct, points, repeat,
+            if (visits.isNull("knownPeople")) null else visits.optInt("knownPeople"),
+            if (visits.isNull("unknownPeopleVisits")) null else visits.optInt("unknownPeopleVisits"))
+    }
+
     private fun loadReport(period: String, anchor: LocalDate) {
         val generation = ++reportGeneration
         val range = period to anchor
@@ -2285,6 +2342,8 @@ class MainActivity : ComponentActivity() {
         reportRange = range
         reportBusy = true
         reportError = ""
+        reportVisits = null
+        reportVisitError = ""
         val start = when(period) {
             "Tuần" -> anchor.minusDays(anchor.dayOfWeek.value.toLong() - 1)
             "Năm" -> anchor.withDayOfYear(1)
@@ -2302,6 +2361,13 @@ class MainActivity : ComponentActivity() {
                 withContext(Dispatchers.Main) {
                     if (generation == reportGeneration && authenticated && reportPeriod == period && reportAnchor == anchor) reportRows = data
                 }
+                val served = runCatching { loadServiceVisitSummary(start.format(dayFmt), end.format(dayFmt), data) }
+                withContext(Dispatchers.Main) {
+                    if (generation == reportGeneration && authenticated && reportPeriod == period && reportAnchor == anchor) {
+                        reportVisits = served.getOrNull()
+                        reportVisitError = if (served.isFailure) "Chưa đồng bộ được sổ lượt phục vụ. Hãy tải lại." else ""
+                    }
+                }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) { if (generation == reportGeneration) reportError = e.message ?: "Không tải được báo cáo." }
             } finally { withContext(Dispatchers.Main) { if (generation == reportGeneration) reportBusy = false } }
@@ -2312,6 +2378,8 @@ class MainActivity : ComponentActivity() {
         val generation = ++insightGeneration
         insightBusy = true
         insightError = ""
+        insightVisits = null
+        insightVisitError = ""
         val end = LocalDate.now(zone)
         val start = end.minusDays(89) // Both dates are inclusive: exactly 90 calendar days.
         lifecycleScope.launch(Dispatchers.IO) {
@@ -2319,6 +2387,13 @@ class MainActivity : ComponentActivity() {
                 val arr = api.callArray("adminList",JSONArray().put(start.format(dayFmt)).put(end.format(dayFmt)))
                 val data = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
                 withContext(Dispatchers.Main) { if (generation == insightGeneration && authenticated) insightRows = data }
+                val served = runCatching { loadServiceVisitSummary(start.format(dayFmt), end.format(dayFmt), data) }
+                withContext(Dispatchers.Main) {
+                    if (generation == insightGeneration && authenticated) {
+                        insightVisits = served.getOrNull()
+                        insightVisitError = if (served.isFailure) "Chưa đồng bộ được sổ lượt phục vụ. Hãy tải lại." else ""
+                    }
+                }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) { if (generation == insightGeneration) insightError = e.message ?: "Không tải được báo cáo." }
             } finally { withContext(Dispatchers.Main) { if (generation == insightGeneration) insightBusy = false } }
@@ -2370,8 +2445,10 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun ServiceBreakdown(p: Palette, data: List<JSONObject>) {
-        val services = data.groupBy{it.optString("service")}.map{it.key to it.value.size}
-            .sortedByDescending{it.second}.take(8)
+        val services = remember(data) {
+            data.groupBy{it.optString("service")}.map{it.key to it.value.size}
+                .sortedByDescending{it.second}.take(8)
+        }
         if(services.isEmpty()) Text("Chưa có dữ liệu",color=p.secondary)
         else {
             val max=services.maxOf{it.second}.coerceAtLeast(1)
@@ -2387,10 +2464,36 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
+    private fun ServiceVisitPanel(p: Palette, summary: ServiceVisitSummary?, error: String, loading: Boolean) {
+        VIPPanel(p) {
+            SectionTitle(p, "Tổng lượt phục vụ", "Sổ lượt phục vụ đồng bộ với website")
+            if (summary == null) {
+                Text(if (loading) "Đang đồng bộ sổ lượt phục vụ…" else error.ifBlank { "Chưa có dữ liệu đồng bộ." },
+                    color=p.secondary, fontSize=12.sp)
+            } else {
+                LabelLine(p, "Tổng lượt phục vụ", summary.total.toString())
+                LabelLine(p, "Qua đặt lịch", summary.viaBooking.toString())
+                LabelLine(p, "Đến trực tiếp", summary.direct.toString())
+                LabelLine(p, "Điểm trên lượt phục vụ", summary.points.toString())
+                LabelLine(p, "Khách quay lại", summary.repeatCustomers.toString())
+                LabelLine(p, "Số người đã xác nhận", summary.knownPeople?.toString() ?: "—")
+                LabelLine(p, "Lượt chưa rõ số người", summary.unknownPeopleVisits?.toString() ?: "—")
+                Text("Lượt phục vụ, số khách và điểm tích lũy là các chỉ số khác nhau.",
+                    color=p.secondary,fontSize=12.sp)
+            }
+        }
+    }
+
+    @Composable
     private fun Reports(p: Palette) {
         LaunchedEffect(reportPeriod,reportAnchor,reportRefresh) { loadReport(reportPeriod,reportAnchor) }
         val categories=listOf("Tổng lịch","Hoàn thành","Đã hủy","Không đến","Chưa hoàn thành","Khách duy nhất")
-        val completed=reportFilter("Hoàn thành",reportRows,false)
+        val metrics = remember(reportRows) {
+            categories.associateWith { reportFilter(it,reportRows,false) }
+        }
+        val completed=metrics["Hoàn thành"].orEmpty()
+        val counts=remember(completed) { completed.groupBy{it.optString("date")}.toSortedMap() }
+        val maxDaily=remember(counts) { counts.values.maxOfOrNull { it.size }?.coerceAtLeast(1) ?: 1 }
         val label=when(reportPeriod){
             "Tuần" -> reportAnchor.format(DateTimeFormatter.ofPattern("'Tuần' ww · MMMM yyyy",Locale("vi","VN")))
             "Năm" -> reportAnchor.year.toString()
@@ -2398,7 +2501,7 @@ class MainActivity : ComponentActivity() {
         }
         LazyColumn(contentPadding=PaddingValues(16.dp),verticalArrangement=Arrangement.spacedBy(18.dp)) {
             if(reportSelected!=null) {
-                val rows=reportFilter(reportSelected!!,reportRows,false)
+                val rows=reportSelected?.let { metrics[it] }.orEmpty()
                 items(rows,key={it.optString("id")}){BookingCard(p,it)}
             } else {
                 item {
@@ -2427,11 +2530,12 @@ class MainActivity : ComponentActivity() {
                     if(reportBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
                     if(reportError.isNotBlank()) Text(reportError,color=MaterialTheme.colorScheme.error)
                 }
+                item { ServiceVisitPanel(p,reportVisits,reportVisitError,reportBusy) }
                 categories.chunked(2).forEach{ chunk ->
                     item {
                         Row(horizontalArrangement=Arrangement.spacedBy(12.dp)) {
                             chunk.forEach{ key ->
-                                val rows=reportFilter(key,reportRows,false)
+                                val rows=metrics[key].orEmpty()
                                 ReportTile(p,key,rows,Modifier.weight(1f)){reportSelected=key}
                             }
                         }
@@ -2440,12 +2544,11 @@ class MainActivity : ComponentActivity() {
                 item {
                     SectionTitle(p,"Xu hướng lịch hoàn thành")
                     VIPPanel(p) {
-                        val counts=completed.groupBy{it.optString("date")}.toSortedMap()
                         if(counts.isEmpty()) Text("Chưa có lượt hoàn thành",color=p.secondary)
                         else counts.entries.toList().takeLast(12).forEach { (day,rows) ->
                             Row(verticalAlignment=Alignment.CenterVertically) {
                                 Text(day.takeLast(5),fontSize=11.sp,color=p.secondary,modifier=Modifier.width(53.dp))
-                                LinearProgressIndicator(progress={rows.size.toFloat()/counts.values.maxOf{it.size}.coerceAtLeast(1)},
+                                LinearProgressIndicator(progress={rows.size.toFloat()/maxDaily},
                                     modifier=Modifier.weight(1f),color=p.accent)
                                 Text(rows.size.toString(),fontSize=11.sp,modifier=Modifier.width(24.dp),
                                     textAlign=TextAlign.End,color=p.ink)
@@ -2466,21 +2569,27 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun Insights(p: Palette) {
         LaunchedEffect(insightRefresh){loadInsights()}
-        val completed=reportFilter("Hoàn thành",insightRows,true)
         val categories=listOf("Lượt hoàn thành","Không đến","Khách quay lại","Lượt khách quay lại","Khách vắng 30+ ngày")
+        val today = LocalDate.now(zone)
+        val metrics = remember(insightRows,today) {
+            categories.associateWith { reportFilter(it,insightRows,true) }
+        }
+        val completed=metrics["Lượt hoàn thành"].orEmpty()
         LazyColumn(contentPadding=PaddingValues(16.dp),verticalArrangement=Arrangement.spacedBy(18.dp)) {
             if(insightSelected!=null) {
-                items(reportFilter(insightSelected!!,insightRows,true),key={it.optString("id")}){BookingCard(p,it)}
+                items(insightSelected?.let { metrics[it] }.orEmpty(),key={it.optString("id")}){BookingCard(p,it)}
             } else {
                 item {
                     SectionTitle(p,"Chăm sóc khách hàng","Phân tích 90 ngày gần nhất từ lịch hẹn thực tế trên website.")
                     if(insightBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
                     if(insightError.isNotBlank())Text(insightError,color=MaterialTheme.colorScheme.error)
                 }
+                item { ServiceVisitPanel(p,insightVisits,insightVisitError,insightBusy) }
+                item { SectionTitle(p,"Phân tích riêng lịch hẹn") }
                 categories.chunked(2).forEach{chunk->item{
                     Row(horizontalArrangement=Arrangement.spacedBy(12.dp)){
                         chunk.forEach { key ->
-                            ReportTile(p,key,reportFilter(key,insightRows,true),Modifier.weight(1f)){insightSelected=key}
+                            ReportTile(p,key,metrics[key].orEmpty(),Modifier.weight(1f)){insightSelected=key}
                         }
                     }
                 }}
