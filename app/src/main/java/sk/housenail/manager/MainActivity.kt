@@ -2263,7 +2263,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun reportFilter(name: String, rows: List<JSONObject>, insight: Boolean): List<JSONObject> {
-        val uniqueRows = rows.distinctBy { it.optString("id") }
+        val uniqueRows = rows.withIndex().associate { (index, row) ->
+            val id = row.optString("id")
+            (if (id.isBlank()) "missing:$index" else "id:$id") to row
+        }.values.toList()
         val complete = uniqueRows.filter { it.completed() && !it.cancelled() && !it.noShow() }
         val phoneGroups = complete.mapNotNull { b ->
             normalizePhone(b.optString("phone"))?.let { it to b }

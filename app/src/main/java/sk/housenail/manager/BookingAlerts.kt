@@ -258,7 +258,12 @@ object BookingAlerts {
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setDefaults(NotificationCompat.DEFAULT_SOUND or NotificationCompat.DEFAULT_VIBRATE)
             .setOnlyAlertOnce(true)
-        NotificationManagerCompat.from(context).notify(notificationId, builder.build())
+        try {
+            NotificationManagerCompat.from(context).notify(notificationId, builder.build())
+        } catch (_: SecurityException) {
+            // Notification permission may be revoked after canNotify().
+            return
+        }
     }
 
     fun testNotification(context: Context) {
