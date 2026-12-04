@@ -306,6 +306,8 @@ class MainActivity : ComponentActivity() {
                     val id = pendingAlertBookingId
                     if (!id.isNullOrBlank()) {
                         selectedBooking = list.firstOrNull { it.optString("id") == id }
+                        selectedBooking?.let { bookingFilter = bookingCategory(it) }
+                        bookingSearch = ""
                         pendingAlertBookingId = null
                     }
                 }
@@ -786,7 +788,10 @@ class MainActivity : ComponentActivity() {
             selectedDay != LocalDate.now(zone) || runCatching { LocalTime.parse(it.optString("endTime")) > LocalTime.now(zone) }.getOrDefault(false)
         }.sortedWith(compareBy<JSONObject> { it.optString("time") }.thenBy { displayName(it) }).take(4)
         val phone = active.count { it.optString("bookingSource") == "phone" }
-        val web = active.size - phone
+        val web = active.count { it.optString("bookingSource").lowercase() in listOf("online", "web", "website") }
+        val app = active.count { it.optString("bookingSource").lowercase() in listOf("app", "ios", "android", "customer_app") }
+        val staff = active.count { it.optString("bookingSource").lowercase() in listOf("admin", "staff") }
+        val unknown = active.size - phone - web - app - staff
 
         LazyColumn(
             contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 10.dp, bottom = 28.dp),
@@ -800,7 +805,7 @@ class MainActivity : ComponentActivity() {
                 Spacer(Modifier.height(13.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(11.dp)) {
                     MetricTile(p, "Tổng lịch hẹn", bookings.size, Icons.Default.CalendarMonth, p.accent, Modifier.weight(1f)) { bookingFilter = "Tất cả"; tab = 1 }
-                    MetricTile(p, "Đang chờ", waiting.size, Icons.Default.Schedule, p.accent, Modifier.weight(1f)) { bookingFilter = "Đang chờ"; tab = 1 }
+                    MetricTile(p, "Cần phục vụ", waiting.size, Icons.Default.Schedule, p.accent, Modifier.weight(1f)) { bookingFilter = "Cần phục vụ"; tab = 1 }
                 }
                 Spacer(Modifier.height(11.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(11.dp)) {
@@ -823,7 +828,7 @@ class MainActivity : ComponentActivity() {
             item {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.weight(1f)) { SectionTitle(p, "Lịch hẹn sắp tới", "Thông tin thật từ hệ thống") }
-                    TextButton(onClick = { bookingFilter = "Đang chờ"; tab = 1 }) { Text("Xem tất cả", fontSize = 12.sp) }
+                    TextButton(onClick = { bookingFilter = "Cần phục vụ"; tab = 1 }) { Text("Xem lịch cần phục vụ", fontSize = 12.sp) }
                 }
                 Spacer(Modifier.height(12.dp))
                 VIPPanel(p) {
@@ -842,7 +847,10 @@ class MainActivity : ComponentActivity() {
                 SectionTitle(p, "Tổng quan hoạt động", "Theo ngày đã chọn")
                 Spacer(Modifier.height(12.dp))
                 VIPPanel(p) {
-                    StatLine(p, "Khách đặt trên web", web)
+                    StatLine(p, "Đặt trực tuyến / website", web)
+                    StatLine(p, "Ứng dụng", app)
+                    StatLine(p, "Admin / nhân viên", staff)
+                    StatLine(p, "Nguồn chưa rõ", unknown)
                     Spacer(Modifier.height(8.dp))
                     LinearProgressIndicator(progress = { if (active.isEmpty()) 0f else web.toFloat() / active.size }, color = p.accent)
                     Spacer(Modifier.height(16.dp))
@@ -1236,7 +1244,7 @@ class MainActivity : ComponentActivity() {
             val ok = when (bookingFilter) {
                 "Cần phục vụ" -> !b.cancelled() && !b.completed() && !b.noShow()
                 "Đang chờ" -> !b.cancelled() && !b.completed() && !b.noShow() &&
-                    (!staffAccount || b.optString("serviceStage", "pending") == "pending")
+                    b.optString("serviceStage", "pending") == "pending"
                 "Đã đến" -> !b.cancelled() && !b.completed() && !b.noShow() && b.optString("serviceStage") == "arrived"
                 "Đang làm" -> !b.cancelled() && !b.completed() && !b.noShow() && b.optString("serviceStage") == "serving"
                 "Hoàn thành" -> !b.cancelled() && b.completed() && !b.noShow()
@@ -1248,7 +1256,7 @@ class MainActivity : ComponentActivity() {
             ok && (bookingSearch.isBlank() || hay.contains(bookingSearch.lowercase()))
         }.sortedWith(compareBy<JSONObject> { it.optString("time") }.thenBy { displayName(it) }.thenBy { it.optString("id") })
         val names = if (staffAccount) listOf("Cần phục vụ", "Đang chờ", "Đã đến", "Đang làm", "Hoàn thành", "Không đến", "Đã hủy", "Tất cả")
-            else listOf("Cần phục vụ", "Đang chờ", "Hoàn thành", "Không đến", "Đã hủy", "Tất cả")
+            else listOf("Cần phục vụ", "Đang chờ", "Đã đến", "Đang làm", "Hoàn thành", "Không đến", "Đã hủy", "Tất cả")
         LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)) {
             item {
@@ -1304,7 +1312,7 @@ class MainActivity : ComponentActivity() {
                     names.forEach { name ->
                         val count = when(name) {
                             "Cần phục vụ" -> bookings.count { !it.cancelled() && !it.completed() && !it.noShow() }
-                            "Đang chờ" -> bookings.count { !it.cancelled() && !it.completed() && !it.noShow() && (!staffAccount || it.optString("serviceStage", "pending") == "pending") }
+                            "Đang chờ" -> bookings.count { !it.cancelled() && !it.completed() && !it.noShow() && it.optString("serviceStage", "pending") == "pending" }
                             "Đã đến" -> bookings.count { !it.cancelled() && !it.completed() && !it.noShow() && it.optString("serviceStage") == "arrived" }
                             "Đang làm" -> bookings.count { !it.cancelled() && !it.completed() && !it.noShow() && it.optString("serviceStage") == "serving" }
                             "Hoàn thành" -> bookings.count { !it.cancelled() && it.completed() && !it.noShow() }
@@ -1399,7 +1407,7 @@ class MainActivity : ComponentActivity() {
                     }
                     Text(durationMinutes(b).toString() + " phút · " + b.optInt("guestCount",1)+" khách",
                         fontSize=12.sp,color=p.secondary)
-                    Text(if (b.optString("bookingSource")=="phone") "☎ Khách gọi đến" else "◎ Khách đặt web",
+                    Text(bookingSourceLabel(b),
                         fontSize=12.sp, color=p.secondary)
                     b.optString("note").takeIf(String::isNotBlank)?.let {
                         Text(it, fontSize=12.sp, maxLines=2, color=p.accent)
@@ -4025,6 +4033,20 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+    private fun bookingCategory(b: JSONObject): String = when {
+        b.cancelled() -> "Đã hủy"
+        b.noShow() -> "Không đến"
+        b.completed() -> "Hoàn thành"
+        else -> "Cần phục vụ"
+    }
+    private fun bookingSourceLabel(b: JSONObject): String = when (b.optString("bookingSource").lowercase()) {
+        "phone" -> "Điện thoại"
+        "online" -> "Đặt trực tuyến"
+        "website", "web" -> "Website"
+        "app", "ios", "android", "customer_app" -> "Ứng dụng"
+        "admin", "staff" -> "Admin / nhân viên"
+        else -> "Nguồn chưa rõ"
+    }
     private fun JSONObject.cancelled() = optString("status") == "cancelled"
     private fun JSONObject.completed() = optString("status") == "completed"
     private fun JSONObject.noShow() = optString("attendanceOutcome") == "no_show"
