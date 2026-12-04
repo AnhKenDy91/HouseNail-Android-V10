@@ -2135,9 +2135,10 @@ class MainActivity : ComponentActivity() {
                                 val selected=if(tier=="auto") c.optString("vipTier") !in listOf("standard","silver","gold","vip")
                                     else c.optString("vipTier")==tier
                                 FilterChip(selected=selected,onClick={
-                                    if(!busy) mutateMember("adminLoyaltySetVipTier",
+                                    if(!busy && !actionLoading && c.optString("createdAt","").let { it.isNotBlank() && it!="null" }) mutateMember("adminLoyaltySetVipTier",
                                         JSONArray().put(c.optString("cardId")).put(tier)
-                                            .put(c.optString("vipTier").takeIf { it in listOf("standard","silver","gold","vip") } ?: "auto"),
+                                            .put(c.optString("vipTier").takeIf { it in listOf("standard","silver","gold","vip") } ?: "auto")
+                                            .put(c.optString("createdAt")),
                                         "Đã cập nhật hạng thành viên.")
                                 },label={Text(if(tier=="auto")"Tự động" else tierTitle(tier))})
                             }
@@ -2216,10 +2217,18 @@ class MainActivity : ComponentActivity() {
             text={Text("Thay đổi trạng thái thẻ sẽ được đồng bộ với website.")},
             confirmButton={TextButton(onClick={
                 confirmLock=false
-                val isLocked=card?.optString("lockStatus")=="locked"
-                mutateMember("adminLoyaltySetLock",
-                    JSONArray().put(card?.optString("cardId") ?: phone).put(!isLocked).put(if(isLocked)"" else lockReason.trim()),
-                    if(isLocked)"Đã mở khóa thẻ." else "Đã khóa thẻ.")
+                val snapshot=card
+                val issuance=snapshot?.optString("createdAt","").orEmpty()
+                if (snapshot == null || issuance.isBlank() || issuance == "null") {
+                    feedback="Hãy tải lại thẻ trước khi đổi trạng thái."
+                } else {
+                    val status=snapshot.optString("lockStatus","active").ifBlank { "active" }
+                    val isLocked=status=="locked"
+                    mutateMember("adminLoyaltySetLock",
+                        JSONArray().put(snapshot.optString("cardId")).put(!isLocked)
+                            .put(if(isLocked)"" else lockReason.trim()).put(issuance).put(status),
+                        if(isLocked)"Đã mở khóa thẻ." else "Đã khóa thẻ.")
+                }
             }){Text("Xác nhận")}},
             dismissButton={TextButton(onClick={confirmLock=false}){Text("Không")}})
         confirmDelete?.let { snapshot ->
