@@ -18,6 +18,7 @@ final class ApiClient {
     static final String API = ORIGIN + "/api/admin";
     static final String AUTH = ORIGIN + "/api/hn-auth";
     private static final String OWNER_COOKIE = "__Host-HNAdmin";
+    private static final Object COOKIE_LOCK = new Object();
 
     static class AuthException extends Exception {
         AuthException() { super("LOGIN_REQUIRED"); }
@@ -48,7 +49,7 @@ final class ApiClient {
         HttpURLConnection conn = open(API);
         conn.setRequestMethod("POST");
         conn.setDoOutput(true);
-        applyOwnerCookie(conn);
+        String requestCookie = applyOwnerCookie(conn);
 
         JSONObject payload = new JSONObject();
         payload.put("action", action);
@@ -56,6 +57,12 @@ final class ApiClient {
         write(conn, payload);
 
         int code = conn.getResponseCode();
+        try { ensureCurrentCookie(requestCookie); }
+        catch (Exception stale) { conn.disconnect(); throw stale; }
+        if (code == 403) {
+            conn.disconnect();
+            throw new Exception("Tài khoản không có quyền thực hiện yêu cầu này.");
+        }
         if (isAuthCode(code)) {
             conn.disconnect();
             throw new AuthException();
@@ -64,15 +71,16 @@ final class ApiClient {
         String contentType = conn.getHeaderField("Content-Type");
         if (contentType == null || !contentType.toLowerCase().contains("application/json")) {
             conn.disconnect();
-            if (code == 200) throw new AuthException();
             throw new Exception("API " + action + ": máy chủ trả dữ liệu không phải JSON (HTTP " + code + ").");
         }
 
-        storeRenewedCookie(conn);
-
-        InputStream is = code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream();
-        String text = readAll(is);
-        conn.disconnect();
+        String text;
+        try {
+            InputStream is = code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream();
+            text = readAll(is);
+            ensureCurrentCookie(requestCookie);
+            storeRenewedCookie(conn, requestCookie);
+        } finally { conn.disconnect(); }
 
         JSONObject envelope = new JSONObject(text);
         if (!envelope.optBoolean("ok", false)) {
@@ -104,11 +112,12 @@ final class ApiClient {
         try {
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
-            applyOwnerCookie(conn);
+            String requestCookie = applyOwnerCookie(conn);
             JSONObject payload = fields == null ? new JSONObject() : new JSONObject(fields.toString());
             payload.put("action", action);
             write(conn, payload);
             int code = conn.getResponseCode();
+            ensureCurrentCookie(requestCookie);
             if (code == 403) throw new Exception("Chỉ chủ tiệm được quản lý nhân viên.");
             if (isAuthCode(code)) throw new AuthException();
             String type = conn.getHeaderField("Content-Type");
@@ -117,7 +126,7 @@ final class ApiClient {
             JSONObject reply = new JSONObject(readAll(code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream()));
             if (code < 200 || code >= 300 || !reply.optBoolean("ok", false))
                 throw new Exception(reply.optString("error", "Máy chủ từ chối yêu cầu."));
-            storeRenewedCookie(conn);
+            storeRenewedCookie(conn, requestCookie);
             return reply;
         } finally { conn.disconnect(); }
     }
@@ -141,13 +150,19 @@ final class ApiClient {
         HttpURLConnection conn = open(AUTH);
         conn.setRequestMethod("POST");
         conn.setDoOutput(true);
-        applyOwnerCookie(conn);
+        String requestCookie = applyOwnerCookie(conn);
 
         JSONObject payload = new JSONObject();
         payload.put("action", action);
         write(conn, payload);
 
         int code = conn.getResponseCode();
+        try { ensureCurrentCookie(requestCookie); }
+        catch (Exception stale) { conn.disconnect(); throw stale; }
+        if (code == 403) {
+            conn.disconnect();
+            throw new Exception("Tài khoản không có quyền thực hiện yêu cầu này.");
+        }
         if (isAuthCode(code)) {
             conn.disconnect();
             throw new AuthException();
@@ -159,11 +174,13 @@ final class ApiClient {
             throw new Exception("Máy chủ chưa phản hồi xác thực HouseNail.");
         }
 
-        storeRenewedCookie(conn);
-        InputStream is = code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream();
-        String text = readAll(is);
-        conn.disconnect();
-        return new JSONObject(text);
+        try {
+            InputStream is = code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream();
+            String text = readAll(is);
+            ensureCurrentCookie(requestCookie);
+            storeRenewedCookie(conn, requestCookie);
+            return new JSONObject(text);
+        } finally { conn.disconnect(); }
     }
 
     private HttpURLConnection open(String url) throws Exception {
@@ -178,33 +195,45 @@ final class ApiClient {
         return conn;
     }
 
-    private void applyOwnerCookie(HttpURLConnection conn) throws Exception {
+    private static String currentOwnerCookie() {
         String all = CookieManager.getInstance().getCookie(ORIGIN);
-        if (all == null || all.trim().isEmpty()) throw new AuthException();
-
-        String owner = null;
-        for (String part : all.split(";")) {
-            String item = part.trim();
-            if (item.startsWith(OWNER_COOKIE + "=")) {
-                owner = item;
-                break;
+        if (all != null) {
+            for (String part : all.split(";")) {
+                String item = part.trim();
+                if (item.startsWith(OWNER_COOKIE + "=") && item.length() > OWNER_COOKIE.length() + 1) return item;
             }
         }
-        if (owner == null || owner.length() <= OWNER_COOKIE.length() + 1) throw new AuthException();
-        conn.setRequestProperty("Cookie", owner);
+        return null;
     }
 
-    private void storeRenewedCookie(HttpURLConnection conn) {
-        String setCookie = conn.getHeaderField("Set-Cookie");
-        if (setCookie != null && setCookie.startsWith(OWNER_COOKIE + "=")) {
-            CookieManager.getInstance().setCookie(ORIGIN, setCookie);
-            CookieManager.getInstance().flush();
+    private String applyOwnerCookie(HttpURLConnection conn) throws Exception {
+        String owner = currentOwnerCookie();
+        if (owner == null) throw new AuthException();
+        conn.setRequestProperty("Cookie", owner);
+        return owner;
+    }
+
+    private static void ensureCurrentCookie(String requestCookie) throws Exception {
+        // A stale request must not log out or return data into another account's session.
+        // Do not classify a stale response as AuthException.
+        if (!java.util.Objects.equals(requestCookie, currentOwnerCookie()))
+            throw new Exception("Phiên đăng nhập đã thay đổi. Hãy tải lại dữ liệu.");
+    }
+
+    private void storeRenewedCookie(HttpURLConnection conn, String requestCookie) throws Exception {
+        synchronized (COOKIE_LOCK) {
+            ensureCurrentCookie(requestCookie);
+            String setCookie = conn.getHeaderField("Set-Cookie");
+            if (setCookie != null && setCookie.startsWith(OWNER_COOKIE + "=")) {
+                CookieManager.getInstance().setCookie(ORIGIN, setCookie);
+                CookieManager.getInstance().flush();
+            }
         }
     }
 
     private static boolean isAuthCode(int code) {
         return code == 301 || code == 302 || code == 303 || code == 307 ||
-               code == 308 || code == 401 || code == 403;
+               code == 308 || code == 401;
     }
 
     private static void write(HttpURLConnection conn, JSONObject payload) throws Exception {

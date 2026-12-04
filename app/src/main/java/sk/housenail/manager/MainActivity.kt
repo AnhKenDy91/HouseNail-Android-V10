@@ -174,13 +174,31 @@ class MainActivity : ComponentActivity() {
         themePrefs.edit().putString("theme", themeName).putBoolean("iosPaletteMigrated", true).apply()
         lockEnabled = getSharedPreferences("housenail_v10", MODE_PRIVATE).getBoolean("deviceLock", false)
         deviceUnlocked = !lockEnabled
-        // Persist a sanitized crash signature so a startup crash can be diagnosed
-        // without adb. The next launch displays the exact exception class and stack.
+        // Persist only exception classes and code locations; never Throwable.message.
         val crashPrefs = getSharedPreferences("hn_startup_diagnostics", MODE_PRIVATE)
+        if (!crashPrefs.getBoolean("sanitized_v2", false)) {
+            crashPrefs.edit().remove("last_crash").putBoolean("sanitized_v2", true).apply()
+        }
         val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             try {
-                val trace = android.util.Log.getStackTraceString(error)
+                val trace = buildString {
+                    var cause: Throwable? = error
+                    val seen = java.util.Collections.newSetFromMap(
+                        java.util.IdentityHashMap<Throwable, Boolean>())
+                    var depth = 0
+                    while (cause != null && depth < 5) {
+                        val item = cause
+                        if (!seen.add(item)) break
+                        appendLine(item.javaClass.name)
+                        item.stackTrace.take(32).forEach { frame ->
+                            appendLine("  at " + frame.className + "." + frame.methodName +
+                                ":" + frame.lineNumber)
+                        }
+                        cause = item.cause
+                        depth++
+                    }
+                }
                 crashPrefs.edit().putString("last_crash", trace.take(7000)).commit()
             } catch (_: Throwable) { }
             if (previousHandler != null) previousHandler.uncaughtException(thread, error)
@@ -208,7 +226,7 @@ class MainActivity : ComponentActivity() {
             BookingAlerts.createChannel(this)
             handleBookingAlert(intent)
         } catch (e: Exception) {
-            android.util.Log.e("HouseNailStartup", "Notification startup failed", e)
+            android.util.Log.e("HouseNailStartup", "Notification startup failed: " + e.javaClass.simpleName)
         }
         setContent { HouseNailV10() }
         verifySession()
