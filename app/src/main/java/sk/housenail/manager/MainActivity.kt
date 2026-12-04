@@ -111,7 +111,7 @@ class MainActivity : ComponentActivity() {
     private var memberRequest = 0
     private var memberHasMore by mutableStateOf(false)
     private var memberRefresh by mutableIntStateOf(0)
-    private var bookingFilter by mutableStateOf("Tất cả")
+    private var bookingFilter by mutableStateOf("Cần phục vụ")
     private var bookingSearch by mutableStateOf("")
     private var timelineMode by mutableStateOf(true)
     private var selectedBooking by mutableStateOf<JSONObject?>(null)
@@ -466,7 +466,7 @@ class MainActivity : ComponentActivity() {
         tabMemberDetails.clear()
         tabScreens.clear()
         bookingSearch = ""
-        bookingFilter = "Tất cả"
+        bookingFilter = "Cần phục vụ"
         screen = "main"
         tab = if (pendingAlertBookingId != null || intent.action == HouseNailTodayWidget.OPEN_TODAY) 1 else 0
         HouseNailTodayWidget.clear(this)
@@ -478,7 +478,7 @@ class MainActivity : ComponentActivity() {
         if (next?.action == HouseNailTodayWidget.OPEN_TODAY) {
             pendingAlertBookingId = null
             selectedDay = LocalDate.now(zone)
-            bookingFilter = "Tất cả"
+            bookingFilter = "Cần phục vụ"
             bookingSearch = ""
             tab = 1
             screen = "main"
@@ -1234,6 +1234,7 @@ class MainActivity : ComponentActivity() {
     private fun Appointments(p: Palette) {
         val filtered = bookings.filter { b ->
             val ok = when (bookingFilter) {
+                "Cần phục vụ" -> !b.cancelled() && !b.completed() && !b.noShow()
                 "Đang chờ" -> !b.cancelled() && !b.completed() && !b.noShow() &&
                     (!staffAccount || b.optString("serviceStage", "pending") == "pending")
                 "Đã đến" -> !b.cancelled() && !b.completed() && !b.noShow() && b.optString("serviceStage") == "arrived"
@@ -1246,8 +1247,8 @@ class MainActivity : ComponentActivity() {
             val hay = listOf(b.optString("name"), b.optString("phone"), b.optString("service")).joinToString(" ").lowercase()
             ok && (bookingSearch.isBlank() || hay.contains(bookingSearch.lowercase()))
         }.sortedWith(compareBy<JSONObject> { it.optString("time") }.thenBy { displayName(it) }.thenBy { it.optString("id") })
-        val names = if (staffAccount) listOf("Tất cả", "Đang chờ", "Đã đến", "Đang làm", "Hoàn thành", "Không đến", "Đã hủy")
-            else listOf("Tất cả", "Đang chờ", "Hoàn thành", "Không đến", "Đã hủy")
+        val names = if (staffAccount) listOf("Cần phục vụ", "Đang chờ", "Đã đến", "Đang làm", "Hoàn thành", "Không đến", "Đã hủy", "Tất cả")
+            else listOf("Cần phục vụ", "Đang chờ", "Hoàn thành", "Không đến", "Đã hủy", "Tất cả")
         LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)) {
             item {
@@ -1302,6 +1303,7 @@ class MainActivity : ComponentActivity() {
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     names.forEach { name ->
                         val count = when(name) {
+                            "Cần phục vụ" -> bookings.count { !it.cancelled() && !it.completed() && !it.noShow() }
                             "Đang chờ" -> bookings.count { !it.cancelled() && !it.completed() && !it.noShow() && (!staffAccount || it.optString("serviceStage", "pending") == "pending") }
                             "Đã đến" -> bookings.count { !it.cancelled() && !it.completed() && !it.noShow() && it.optString("serviceStage") == "arrived" }
                             "Đang làm" -> bookings.count { !it.cancelled() && !it.completed() && !it.noShow() && it.optString("serviceStage") == "serving" }
@@ -1705,7 +1707,7 @@ class MainActivity : ComponentActivity() {
                 Spacer(Modifier.height(12.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedButton(onClick = { openBookingEditor() }, modifier = Modifier.weight(1f)) { Text("Thêm lịch") }
-                    OutlinedButton(onClick = { tab = 1; bookingFilter = "Tất cả" }, modifier = Modifier.weight(1f)) { Text("Lịch hẹn") }
+                    OutlinedButton(onClick = { tab = 1; bookingFilter = "Cần phục vụ" }, modifier = Modifier.weight(1f)) { Text("Lịch hẹn") }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedButton(onClick = { tab = 2 }, modifier = Modifier.weight(1f)) { Text("Tìm khách") }
@@ -1714,7 +1716,7 @@ class MainActivity : ComponentActivity() {
             } }
             item { Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Lịch cần xử lý", fontSize = 20.sp, fontFamily = FontFamily.Serif, fontWeight = FontWeight.SemiBold, color = p.ink, modifier = Modifier.weight(1f))
-                TextButton(onClick = { bookingFilter = "Tất cả"; tab = 1 }) { Text("Xem tất cả") }
+                TextButton(onClick = { bookingFilter = "Cần phục vụ"; tab = 1 }) { Text("Xem lịch cần phục vụ") }
             } }
             if (loading && bookings.isEmpty()) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
             else if (open.isEmpty()) item { VIPPanel(p) { Text("Không còn lịch chờ xử lý trong ngày này", color = p.accent) } }
