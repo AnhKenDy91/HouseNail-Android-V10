@@ -1991,6 +1991,17 @@ class MainActivity : ComponentActivity() {
         return number + if (card.opt("contactPhoneVerified") == false) " · Chưa xác minh" else ""
     }
 
+    // Advisory only; never use review flags to alter card identity or points.
+    private fun memberReviewMessages(card: JSONObject): List<String> {
+        val flags = card.optJSONArray("reviewFlags")
+        val values = (0 until (flags?.length() ?: 0)).map { flags?.optString(it) }
+        return buildList {
+            if ("phone_format_review" in values) add("Số điện thoại cần kiểm tra")
+            if (card.optBoolean("possibleDuplicate") || "similar_name_one_digit" in values)
+                add("Nghi trùng thẻ: tên giống, số gần giống")
+        }
+    }
+
     @Composable
     private fun MemberCard(p: Palette, m: JSONObject) {
         VIPPanel(p, Modifier.clickable { selectedMember = m.optString("cardId") }) {
@@ -2004,6 +2015,7 @@ class MainActivity : ComponentActivity() {
                         Text(tierTitle(effectiveTier(m)).uppercase(), fontSize = 9.sp, fontWeight = FontWeight.Bold, color = p.accent)
                     }
                     Text(memberContactText(m), fontSize = 12.sp, color = p.secondary)
+                    memberReviewMessages(m).forEach { Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.error) }
                     Row {
                         Text("Hành trình thưởng", fontSize = 12.sp, color = p.ink)
                         Spacer(Modifier.weight(1f))
@@ -2122,6 +2134,13 @@ class MainActivity : ComponentActivity() {
             }
             card?.let { c ->
                 item { VIPMemberCard(p, c) }
+                if (memberReviewMessages(c).isNotEmpty()) item {
+                    VIPPanel(p) {
+                        Text("Cần kiểm tra thông tin thẻ", fontWeight = FontWeight.SemiBold, color = p.ink)
+                        memberReviewMessages(c).forEach { Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.error) }
+                        Text("Chỉ là cảnh báo. Xác minh với khách; không tự gộp hoặc xóa thẻ.", fontSize = 12.sp, color = p.secondary)
+                    }
+                }
                 item {
                     VIPPanel(p) {
                         Text("Ghi nhận hoàn thành",fontWeight=FontWeight.SemiBold,color=p.ink)
