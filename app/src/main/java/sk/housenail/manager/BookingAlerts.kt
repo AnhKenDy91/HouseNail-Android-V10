@@ -29,6 +29,8 @@ import org.json.JSONObject
 import java.time.LocalDate
 import java.time.ZoneId
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * HouseNail new-booking alerts. Foreground and WorkManager scans use the existing
@@ -48,11 +50,11 @@ object BookingAlerts {
                 WorkManager.initialize(ctx, Configuration.Builder().build())
                 WorkManager.getInstance(ctx)
             } catch (e: Exception) {
-                android.util.Log.e("HouseNailAlerts", "WorkManager unavailable", e)
+                android.util.Log.e("HouseNailAlerts", "WorkManager unavailable: " + e.javaClass.simpleName)
                 null
             }
         } catch (e: Exception) {
-            android.util.Log.e("HouseNailAlerts", "WorkManager unavailable", e)
+            android.util.Log.e("HouseNailAlerts", "WorkManager unavailable: " + e.javaClass.simpleName)
             null
         }
     }
@@ -68,6 +70,24 @@ object BookingAlerts {
     private const val KEY_SEEN = "seen_ids"
     private const val KEY_FCM_TOKEN = "fcm_token"
     private const val KEY_SERVER_TOKEN = "server_fcm_token"
+    private const val KEY_REGISTERED_AT = "server_fcm_registered_at_v2"
+    private val grantQueue = Executors.newSingleThreadExecutor()
+    private val grantGeneration = AtomicLong(0)
+    private val pendingRegistration = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val refreshAfter = TimeUnit.HOURS.toMillis(12)
+
+    private fun clearGrant(context: Context) {
+        prefs(context).edit().remove(KEY_SERVER_TOKEN).remove(KEY_REGISTERED_AT).apply()
+    }
+
+    private fun unregisterToken(context: Context, token: String?) {
+        if (token.isNullOrBlank()) return
+        try {
+            ApiClient().call("adminFcmUnregister", JSONArray().put(JSONObject().put("token", token)))
+        } catch (_: Exception) {
+            // Backend also revokes grants on logout. Never block local sign-out.
+        }
+    }
 
     private fun prefs(context: Context) = context.applicationContext.getSharedPreferences(PREF, Context.MODE_PRIVATE)
 
@@ -84,7 +104,9 @@ object BookingAlerts {
     fun fcmServerRegistered(context: Context): Boolean {
         val p = prefs(context)
         val token = p.getString(KEY_FCM_TOKEN, null)
-        return !token.isNullOrBlank() && p.getString(KEY_SERVER_TOKEN, null) == token
+        val age = System.currentTimeMillis() - p.getLong(KEY_REGISTERED_AT, 0)
+        return loggedIn(context) && enabled(context) && !token.isNullOrBlank() &&
+            p.getString(KEY_SERVER_TOKEN, null) == token && age in 0 until refreshAfter
     }
 
     fun createChannel(context: Context) {
@@ -118,7 +140,13 @@ object BookingAlerts {
 
     fun start(context: Context, staff: Boolean = prefs(context).getBoolean(KEY_STAFF, false)) {
         val ctx = context.applicationContext
-        prefs(ctx).edit().putBoolean(KEY_ACTIVE, true).putBoolean(KEY_STAFF, staff).apply()
+        val p = prefs(ctx)
+        if (!loggedIn(ctx) || p.getBoolean(KEY_STAFF, false) != staff) {
+            grantGeneration.incrementAndGet()
+            clearGrant(ctx)
+            p.edit().remove(KEY_SEEN).remove(KEY_PRIMED).apply()
+        }
+        p.edit().putBoolean(KEY_ACTIVE, true).putBoolean(KEY_STAFF, staff).apply()
         createChannel(ctx)
         if (!enabled(ctx)) return
         val constraints = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
@@ -128,7 +156,7 @@ object BookingAlerts {
         safeWorkManager(ctx)?.enqueueUniquePeriodicWork(
             WORK_NAME, ExistingPeriodicWorkPolicy.KEEP, request
         )
-        if (!staff) initializeFcmAndSync(ctx)
+        initializeFcmAndSync(ctx)
     }
 
     fun setEnabled(context: Context, value: Boolean) {
@@ -140,31 +168,38 @@ object BookingAlerts {
         if (value && loggedIn(ctx)) {
             start(ctx)
         } else {
+            val generation = grantGeneration.incrementAndGet()
+            val token = prefs(ctx).getString(KEY_FCM_TOKEN, null)
+            clearGrant(ctx)
             safeWorkManager(ctx)?.cancelUniqueWork(WORK_NAME)
+            NotificationManagerCompat.from(ctx).cancelAll()
+            if (loggedIn(ctx)) grantQueue.execute {
+                if (generation == grantGeneration.get() && loggedIn(ctx) && !enabled(ctx)) {
+                    unregisterToken(ctx, token)
+                }
+            }
         }
     }
 
-    /** Must be called before revoking the owner cookie. */
+    /** Must be called before revoking the owner cookie, from an IO thread. */
     fun unregisterBeforeLogout(context: Context) {
         val ctx = context.applicationContext
         val token = prefs(ctx).getString(KEY_FCM_TOKEN, null)
-        if (!token.isNullOrBlank() && prefs(ctx).getString(KEY_SERVER_TOKEN, null) == token) {
-            try {
-                ApiClient().call("adminFcmUnregister", JSONArray().put(JSONObject().put("token", token)))
-            } catch (_: Exception) {
-                // Never block logout on push unregistration.
-            }
-        }
-        prefs(ctx).edit().putBoolean(KEY_ACTIVE, false).remove(KEY_SERVER_TOKEN)
-            .remove(KEY_SEEN).remove(KEY_PRIMED).apply()
-        safeWorkManager(ctx)?.cancelUniqueWork(WORK_NAME)
+        markLoggedOut(ctx)
+        try {
+            // Serialize with an in-flight registration. Server logout still revokes the grant
+            // if the network is unavailable.
+            grantQueue.submit { unregisterToken(ctx, token) }.get(10, TimeUnit.SECONDS)
+        } catch (_: Exception) { }
     }
 
     fun markLoggedOut(context: Context) {
         val ctx = context.applicationContext
+        grantGeneration.incrementAndGet()
         prefs(ctx).edit().putBoolean(KEY_ACTIVE, false).remove(KEY_SERVER_TOKEN)
-            .remove(KEY_SEEN).remove(KEY_PRIMED).apply()
+            .remove(KEY_REGISTERED_AT).remove(KEY_SEEN).remove(KEY_PRIMED).apply()
         safeWorkManager(ctx)?.cancelUniqueWork(WORK_NAME)
+        NotificationManagerCompat.from(ctx).cancelAll()
     }
 
     /** First run: snapshot silently; subsequent scans alert only on unseen booking IDs. */
@@ -175,8 +210,11 @@ object BookingAlerts {
         val staff = prefs(ctx).getBoolean(KEY_STAFF, false)
         val from = if (staff) today else today.minusDays(7)
         val to = today.plusDays(if (staff) 30 else 180)
+        val generation = grantGeneration.get()
         val rows = ApiClient().callArray("adminList", JSONArray().put(from.toString()).put(to.toString()))
+        if (generation != grantGeneration.get()) return
         reconcile(ctx, rows)
+        if (!fcmServerRegistered(ctx)) initializeFcmAndSync(ctx)
     }
 
     @Synchronized
@@ -218,11 +256,23 @@ object BookingAlerts {
     @Synchronized
     fun receiveFcmBooking(context: Context, id: String, date: String, time: String, name: String, service: String) {
         if (!enabled(context) || !loggedIn(context) || id.isBlank()) return
+        // Push is a hint, not an authority for customer details. An old queued
+        // message must never display another account's data after logout.
+        if (!fcmServerRegistered(context)) return
+        if (!id.startsWith("fcm_test_")) {
+            val generation = grantGeneration.get()
+            grantQueue.execute {
+                if (generation == grantGeneration.get() && loggedIn(context) && enabled(context)) {
+                    try { checkNow(context) } catch (_: Exception) { }
+                }
+            }
+            return
+        }
         val p = prefs(context)
         val seen = p.getStringSet(KEY_SEEN, emptySet())?.toMutableSet() ?: mutableSetOf()
         if (!seen.add(id)) return
         p.edit().putStringSet(KEY_SEEN, seen).apply()
-        post(context, id, date, time, name, service, false)
+        post(context, id, "", "", "Thông báo thử", "Kiểm tra FCM HouseNail", false)
     }
 
     private fun post(
@@ -272,7 +322,8 @@ object BookingAlerts {
     }
 
     private fun initializeFcmAndSync(context: Context) {
-        if (!isFcmConfigured() || !enabled(context)) return
+        if (!isFcmConfigured() || !enabled(context) || !loggedIn(context) ||
+            !canNotify(context) || fcmServerRegistered(context)) return
         try {
             if (FirebaseApp.getApps(context).isEmpty()) {
                 val options = FirebaseOptions.Builder()
@@ -295,23 +346,30 @@ object BookingAlerts {
         val ctx = context.applicationContext
         if (token.isBlank()) return
         val p = prefs(ctx)
+        val oldToken = p.getString(KEY_FCM_TOKEN, null)
         p.edit().putString(KEY_FCM_TOKEN, token).apply()
-        if (!loggedIn(ctx) || !enabled(ctx) || !isFcmConfigured() || p.getBoolean(KEY_STAFF, false)) return
-        if (p.getString(KEY_SERVER_TOKEN, null) == token) return
-        Thread {
+        if (!loggedIn(ctx) || !enabled(ctx) || !isFcmConfigured() || !canNotify(ctx)) return
+        if (fcmServerRegistered(ctx) || !pendingRegistration.compareAndSet(false, true)) return
+        val generation = grantGeneration.get()
+        grantQueue.execute {
             try {
+                if (generation != grantGeneration.get() || !loggedIn(ctx) || !enabled(ctx) ||
+                    p.getString(KEY_FCM_TOKEN, null) != token) return@execute
+                if (!oldToken.isNullOrBlank() && oldToken != token) unregisterToken(ctx, oldToken)
                 val result = ApiClient().call(
                     "adminFcmRegister", JSONArray().put(
                         JSONObject().put("token", token).put("platform", "android")
                     )
                 )
-                if (result.optBoolean("registered")) {
-                    prefs(ctx).edit().putString(KEY_SERVER_TOKEN, token).apply()
+                if (result.optBoolean("registered") && generation == grantGeneration.get() &&
+                    loggedIn(ctx) && enabled(ctx) && p.getString(KEY_FCM_TOKEN, null) == token) {
+                    p.edit().putString(KEY_SERVER_TOKEN, token)
+                        .putLong(KEY_REGISTERED_AT, System.currentTimeMillis()).apply()
                 }
             } catch (_: Exception) {
-                // The live Worker may not yet support FCM: keep polling active.
-            }
-        }.start()
+                // Older Workers may not permit staff FCM yet; polling remains available.
+            } finally { pendingRegistration.set(false) }
+        }
     }
 }
 
