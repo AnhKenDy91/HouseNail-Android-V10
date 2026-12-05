@@ -1,7 +1,5 @@
 name: QA full audit HouseNail Android
 on:
-  push:
-    branches: [qa/full-audit-20261205]
   workflow_dispatch:
 permissions:
   contents: read
