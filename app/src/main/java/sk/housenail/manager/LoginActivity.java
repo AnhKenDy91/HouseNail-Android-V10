@@ -21,21 +21,30 @@ public class LoginActivity extends Activity {
     private ProgressBar progress;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private boolean finished = false;
+    private boolean checking = false;
 
     private final Runnable poll = new Runnable() {
         @Override public void run() {
-            if (finished || isFinishing()) return;
+            if (finished || checking || isFinishing() || isDestroyed()) return;
+            checking = true;
             new Thread(() -> {
                 try {
                     new ApiClient().verifyOwnerSession();
                     runOnUiThread(() -> {
-                        if (finished) return;
+                        checking = false;
+                        if (finished || isFinishing() || isDestroyed()) return;
                         finished = true;
                         setResult(RESULT_OK);
                         finish();
                     });
                 } catch (Exception ignored) {
-                    handler.postDelayed(this, 3000);
+                    runOnUiThread(() -> {
+                        checking = false;
+                        if (!finished && !isFinishing() && !isDestroyed()) {
+                            handler.removeCallbacks(this);
+                            handler.postDelayed(this, 3000);
+                        }
+                    });
                 }
             }).start();
         }
@@ -118,6 +127,7 @@ public class LoginActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        finished = true;
         handler.removeCallbacksAndMessages(null);
         if (webView != null) webView.destroy();
         super.onDestroy();

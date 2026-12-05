@@ -118,6 +118,13 @@ class MainActivity : ComponentActivity() {
     private var selectedMember by mutableStateOf<String?>(null)
     private var themeName by mutableStateOf("mint")
     private var lastSync by mutableStateOf<String?>(null)
+    private var dayReadError by mutableStateOf(false)
+    private fun dayCount(value: Int): String = if (lastSync == null) "—" else value.toString()
+    private fun daySyncText(): String = when {
+        dayReadError -> "Chưa tải được lịch. Hãy đồng bộ lại."
+        dayLoading || lastSync == null -> "Đang kết nối dữ liệu"
+        else -> "Đồng bộ lúc $lastSync"
+    }
     private var screen by mutableStateOf("main")
     private var printedCodeToBind by mutableStateOf<String?>(null)
     private var reportPeriod by mutableStateOf("Tháng")
@@ -283,24 +290,56 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun clearCalendarSnapshot() {
+        bookings = emptyList()
+        lastSync = null
+        selectedBooking = null
+        tabBookingDetails.clear()
+    }
+
+    private fun selectCalendarDay(day: LocalDate) {
+        if (day == selectedDay) return
+        bookingLoadGeneration++
+        dayRequestActive = false
+        dayLoading = false
+        dayReadError = false
+        pendingAlertBookingId = null
+        clearCalendarSnapshot()
+        selectedDay = day
+    }
+
+    private fun validatedDayRows(day: String, rows: JSONArray): List<JSONObject> {
+        val list = (0 until rows.length()).map { index ->
+            rows.optJSONObject(index) ?: throw IllegalArgumentException("Dữ liệu lịch không hợp lệ.")
+        }
+        return HNCalendarReadPolicy.validate(day, list, { it.opt("id") as? String }, { it.opt("date") as? String })
+    }
+
     private fun reloadDay(background: Boolean = false) {
+        if (!authenticated) return
         if (background && (dayRequestActive || actionLoading)) return
         dayRequestActive = true
-        dayLoading = !background
+        dayLoading = !background || lastSync == null
+        dayReadError = false
         val day = selectedDay.format(dayFmt)
         val generation = ++bookingLoadGeneration
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val arr = api.callArray("adminList", JSONArray().put(day).put(day))
-                val list = mutableListOf<JSONObject>()
-                for (i in 0 until arr.length()) arr.optJSONObject(i)?.let(list::add)
+                val list = validatedDayRows(day, arr)
                 withContext(Dispatchers.Main) {
-                    if (generation != bookingLoadGeneration || !authenticated) return@withContext
+                    if (!HNCalendarReadPolicy.accepts(day, selectedDay.format(dayFmt), generation, bookingLoadGeneration, authenticated)) return@withContext
                     bookings = list
+                    dayReadError = false
                     if (!staffAccount) HouseNailTodayWidget.save(this@MainActivity, day, list)
                     val openID = selectedBooking?.optString("id")
                     if (!openID.isNullOrEmpty()) {
-                        list.firstOrNull { it.optString("id") == openID }?.let { selectedBooking = it }
+                        selectedBooking = list.firstOrNull { it.optString("id") == openID }
+                    }
+                    val latestById = list.associateBy { it.optString("id") }
+                    for (key in tabBookingDetails.keys.toList()) {
+                        val latest = latestById[tabBookingDetails[key]?.optString("id")]
+                        if (latest == null) tabBookingDetails.remove(key) else tabBookingDetails[key] = latest
                     }
                     lastSync = java.time.LocalTime.now(zone).format(DateTimeFormatter.ofPattern("HH:mm"))
                     val id = pendingAlertBookingId
@@ -313,9 +352,15 @@ class MainActivity : ComponentActivity() {
                 }
             } catch (_: ApiClient.AuthException) {
                 withContext(Dispatchers.Main) { if (generation == bookingLoadGeneration && authenticated) openLogin() }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    if (generation == bookingLoadGeneration && !background) toast(e.message ?: "Không tải được lịch.")
+                    if (HNCalendarReadPolicy.accepts(day, selectedDay.format(dayFmt), generation, bookingLoadGeneration, authenticated)) {
+                        clearCalendarSnapshot()
+                        dayReadError = true
+                        if (!background) toast("Không tải được lịch. Hãy đồng bộ lại.")
+                    }
                 }
             } finally {
                 withContext(Dispatchers.Main) { if (generation == bookingLoadGeneration) {
@@ -335,9 +380,9 @@ class MainActivity : ComponentActivity() {
         val generation = bookingLoadGeneration
         val day = today.format(dayFmt)
         try {
-            val rows = withContext(Dispatchers.IO) { api.callArray("adminList", JSONArray().put(day).put(day)) }
+            val rows = withContext(Dispatchers.IO) { validatedDayRows(day, api.callArray("adminList", JSONArray().put(day).put(day))) }
             if (authenticated && !staffAccount && generation == bookingLoadGeneration && selectedDay != today) {
-                HouseNailTodayWidget.save(this, day, (0 until rows.length()).mapNotNull { rows.optJSONObject(it) })
+                HouseNailTodayWidget.save(this, day, rows)
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -456,7 +501,9 @@ class MainActivity : ComponentActivity() {
         insightError = ""
         memberRequest++
         memberLoading = false
-        bookings = emptyList()
+        clearCalendarSnapshot()
+        dayReadError = false
+        staffAccount = false
         members = emptyList()
         memberPage = 1
         memberTotal = 0
@@ -479,7 +526,7 @@ class MainActivity : ComponentActivity() {
     private fun handleBookingAlert(next: Intent?) {
         if (next?.action == HouseNailTodayWidget.OPEN_TODAY) {
             pendingAlertBookingId = null
-            selectedDay = LocalDate.now(zone)
+            selectCalendarDay(LocalDate.now(zone))
             bookingFilter = "Cần phục vụ"
             bookingSearch = ""
             tab = 1
@@ -493,7 +540,7 @@ class MainActivity : ComponentActivity() {
         val date = next.getStringExtra("hn_booking_date")
         val bookingId = next.getStringExtra("hn_booking_id")
         val parsed = runCatching { LocalDate.parse(date) }.getOrNull()
-        if (parsed != null) selectedDay = parsed
+        if (parsed != null) selectCalendarDay(parsed)
         if (!bookingId.isNullOrBlank() && !bookingId.startsWith("summary_") && !bookingId.startsWith("test_")) {
             pendingAlertBookingId = bookingId
         }
@@ -536,13 +583,8 @@ class MainActivity : ComponentActivity() {
         }
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == 4101 && resultCode == Activity.RESULT_OK) {
-            authenticated = true
-            BookingAlerts.start(this)
-            BookingAlerts.requestPermissionIfNeeded(this)
-            lifecycleScope.launch(Dispatchers.IO) {
-                try { BookingAlerts.checkNow(this@MainActivity) } catch (_: Exception) {}
-            }
-            reloadDay()
+            // A WebView result alone does not establish a server-verified role.
+            verifySession()
         }
     }
 
@@ -832,7 +874,9 @@ class MainActivity : ComponentActivity() {
                 }
                 Spacer(Modifier.height(12.dp))
                 VIPPanel(p) {
-                    if (upcoming.isEmpty()) {
+                    if (lastSync == null) {
+                        EmptyBlock(p, "Chưa có dữ liệu xác nhận", daySyncText())
+                    } else if (upcoming.isEmpty()) {
                         EmptyBlock(p, "Không có lịch sắp tới", "Chọn ngày khác hoặc tạo lịch hẹn mới.")
                     } else {
                         upcoming.forEachIndexed { index, b ->
@@ -863,7 +907,7 @@ class MainActivity : ComponentActivity() {
                     Row {
                         Text("Thời lượng dịch vụ", color = p.ink)
                         Spacer(Modifier.weight(1f))
-                        Text(active.sumOf { durationMinutes(it) }.toString() + " phút", color = p.ink, fontWeight = FontWeight.SemiBold)
+                        Text(dayCount(active.sumOf { durationMinutes(it) }) + " phút", color = p.ink, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -940,25 +984,25 @@ class MainActivity : ComponentActivity() {
     private fun DaySelector(p: Palette) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { selectedDay = selectedDay.minusDays(1); reloadDay() }) { Icon(Icons.Default.ChevronLeft, "Ngày trước", tint = p.ink) }
+                IconButton(onClick = { selectCalendarDay(selectedDay.minusDays(1)); reloadDay() }) { Icon(Icons.Default.ChevronLeft, "Ngày trước", tint = p.ink) }
                 Box(Modifier.weight(1f).clip(CircleShape).background(p.paper).clickable { chooseDate() }.padding(horizontal = 14.dp, vertical = 10.dp), contentAlignment = Alignment.Center) {
                     Text(selectedDay.format(DateTimeFormatter.ofPattern("d MMMM yyyy", Locale("vi", "VN"))), fontSize = 14.sp, fontWeight = FontWeight.Medium, color = p.ink)
                 }
-                IconButton(onClick = { selectedDay = selectedDay.plusDays(1); reloadDay() }) { Icon(Icons.Default.ChevronRight, "Ngày sau", tint = p.ink) }
+                IconButton(onClick = { selectCalendarDay(selectedDay.plusDays(1)); reloadDay() }) { Icon(Icons.Default.ChevronRight, "Ngày sau", tint = p.ink) }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Default.Schedule, null, tint = p.secondary, modifier = Modifier.size(15.dp))
                 Spacer(Modifier.width(5.dp))
                 Text("Giờ Slovakia", fontSize = 12.sp, color = p.secondary)
                 Spacer(Modifier.weight(1f))
-                TextButton(onClick = { selectedDay = LocalDate.now(zone); reloadDay() }) { Text("Hôm nay", color = p.accent, fontWeight = FontWeight.SemiBold) }
+                TextButton(onClick = { selectCalendarDay(LocalDate.now(zone)); reloadDay() }) { Text("Hôm nay", color = p.accent, fontWeight = FontWeight.SemiBold) }
             }
         }
     }
 
     private fun chooseDate() {
         DatePickerDialog(this, { _, year, month, day ->
-            selectedDay = LocalDate.of(year, month + 1, day)
+            selectCalendarDay(LocalDate.of(year, month + 1, day))
             reloadDay()
         }, selectedDay.year, selectedDay.monthValue - 1, selectedDay.dayOfMonth).show()
     }
@@ -972,7 +1016,7 @@ class MainActivity : ComponentActivity() {
                 Box(Modifier.size(7.dp).clip(CircleShape).background(if (lastSync != null) p.accent else Color(0xFFFFA200)))
             }
             Spacer(Modifier.width(8.dp))
-            Text(if (lastSync == null) "Đang kết nối dữ liệu" else "Đồng bộ lúc $lastSync",
+            Text(daySyncText(),
                 color = p.secondary, fontSize = 12.sp, modifier = Modifier.weight(1f))
             IconButton(onClick = { reloadDay() }, modifier = Modifier.size(28.dp), enabled = !loading) {
                 Icon(Icons.Default.Refresh, "Đồng bộ lại", tint = p.accent, modifier = Modifier.size(18.dp))
@@ -1118,14 +1162,14 @@ class MainActivity : ComponentActivity() {
                     editorOpen = false
                     editorMoving = null
                     selectedBooking = null
-                    selectedDay = date
+                    selectCalendarDay(date)
                     reloadDay()
                     toast(if (moving == null) "Đã tạo lịch khách gọi đến." else "Đã đổi lịch hẹn.")
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     editorNeedsVerification = true
-                    selectedDay = date
+                    selectCalendarDay(date)
                     reloadDay()
                     editorError = (e.message ?: "Chưa xác nhận được thao tác.") +
                         " Đóng bảng và kiểm tra danh sách trước khi thử lần nữa."
@@ -1306,7 +1350,7 @@ class MainActivity : ComponentActivity() {
                             .border(.8.dp, p.border, CircleShape).clickable { bookingFilter=name }
                             .padding(horizontal = 13.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                             Text(name, fontSize = 13.sp, color = if(selected) Color.White else p.ink)
-                            Text(count.toString(), fontSize = 10.sp, fontWeight = FontWeight.Bold,
+                            Text(dayCount(count), fontSize = 10.sp, fontWeight = FontWeight.Bold,
                                 color = if(selected) Color.White else p.ink)
                         }
                     }
@@ -1314,7 +1358,7 @@ class MainActivity : ComponentActivity() {
             }
             item {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(filtered.size.toString() + " lịch phù hợp", fontSize = 17.sp,
+                    Text(dayCount(filtered.size) + " lịch phù hợp", fontSize = 17.sp,
                         fontFamily = FontFamily.Serif, color = p.ink, modifier = Modifier.weight(1f))
                     Row(Modifier.clip(RoundedCornerShape(10.dp)).background(p.surface),
                         horizontalArrangement = Arrangement.spacedBy(1.dp)) {
@@ -1336,11 +1380,14 @@ class MainActivity : ComponentActivity() {
                 }
             }
             if (filtered.isEmpty() && !loading) item {
-                VIPPanel(p) { EmptyBlock(p, "Chưa có lịch phù hợp", "Đổi bộ lọc, chọn ngày khác hoặc tạo lịch mới.") }
+                VIPPanel(p) {
+                    if (lastSync == null) EmptyBlock(p, "Chưa có dữ liệu xác nhận", daySyncText())
+                    else EmptyBlock(p, "Chưa có lịch phù hợp", "Đổi bộ lọc, chọn ngày khác hoặc tạo lịch mới.")
+                }
             }
             items(filtered, key = { it.optString("id") }) { b -> BookingCard(p, b) }
             item {
-                Text(if(lastSync == null) "Đang kết nối dữ liệu" else "Đồng bộ lúc " + lastSync,
+                Text(daySyncText(),
                     color = p.secondary, fontSize = 12.sp,
                     modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
             }
@@ -1676,7 +1723,7 @@ class MainActivity : ComponentActivity() {
                         Text("Tổng quan công việc", fontSize = 22.sp, fontFamily = FontFamily.Serif, fontWeight = FontWeight.SemiBold, color = p.ink)
                         Text(selectedDay.toString(), fontSize = 14.sp, color = p.secondary)
                     }
-                    OutlinedButton(onClick = { selectedDay = LocalDate.now(zone); reloadDay() }) { Text("Hôm nay") }
+                    OutlinedButton(onClick = { selectCalendarDay(LocalDate.now(zone)); reloadDay() }) { Text("Hôm nay") }
                 }
                 Spacer(Modifier.height(12.dp)); SyncBanner(p)
             } }
@@ -1708,6 +1755,7 @@ class MainActivity : ComponentActivity() {
                 TextButton(onClick = { bookingFilter = "Cần phục vụ"; tab = 1 }) { Text("Xem lịch cần phục vụ") }
             } }
             if (loading && bookings.isEmpty()) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+            else if (lastSync == null) item { VIPPanel(p) { Text(daySyncText(), color = p.secondary) } }
             else if (open.isEmpty()) item { VIPPanel(p) { Text("Không còn lịch chờ xử lý trong ngày này", color = p.accent) } }
             items(open.take(5), key = { it.optString("id") }) { b -> VIPPanel(p) { UpcomingRow(p, b) } }
             item { Text("Lịch, trạng thái và điểm được đọc trực tiếp từ dữ liệu chung của tiệm.", fontSize = 12.sp, color = p.secondary) }
@@ -1721,7 +1769,7 @@ class MainActivity : ComponentActivity() {
             .clickable(onClick = onClick).padding(10.dp), horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically)) {
             Icon(symbol, null, tint = p.accent, modifier = Modifier.size(23.dp))
-            Text(count.toString(), fontSize = 25.sp, fontWeight = FontWeight.Bold, color = p.accent)
+            Text(dayCount(count), fontSize = 25.sp, fontWeight = FontWeight.Bold, color = p.accent)
             Text(label, fontSize = 10.sp, maxLines = 1, fontWeight = FontWeight.SemiBold, color = p.accent)
         }
     }
@@ -3683,7 +3731,7 @@ class MainActivity : ComponentActivity() {
                 Spacer(Modifier.weight(1f))
                 Icon(Icons.Default.NorthEast, null, tint = p.champagne, modifier = Modifier.size(14.dp))
             }
-            Text(value.toString(), fontSize = 31.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
+            Text(dayCount(value), fontSize = 31.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
             Text(title, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = p.ink.copy(alpha = .75f), maxLines = 1)
         }
     }
@@ -3733,7 +3781,7 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun StatLine(p: Palette, label: String, value: Int) {
-        Row { Text(label, color = p.ink); Spacer(Modifier.weight(1f)); Text(value.toString(), fontWeight = FontWeight.SemiBold, color = p.ink) }
+        Row { Text(label, color = p.ink); Spacer(Modifier.weight(1f)); Text(dayCount(value), fontWeight = FontWeight.SemiBold, color = p.ink) }
     }
 
     @Composable

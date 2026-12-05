@@ -29,7 +29,7 @@ final class ApiClient {
         if (!response.optBoolean("ok", false) || response.optString("email", "").isEmpty()) {
             throw new AuthException();
         }
-        String role = response.optString("role", "owner");
+        String role = response.optString("role", "");
         if (!("owner".equals(role) || "staff".equals(role))) {
             throw new Exception("Vai trò HouseNail không hợp lệ.");
         }
