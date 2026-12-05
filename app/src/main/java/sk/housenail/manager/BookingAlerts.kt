@@ -68,6 +68,7 @@ object BookingAlerts {
     private const val KEY_STAFF = "staff_session"
     private const val KEY_PRIMED = "primed"
     private const val KEY_SEEN = "seen_ids"
+    private const val KEY_CHANGE_SEEN = "seen_changes"
     private const val KEY_FCM_TOKEN = "fcm_token"
     private const val KEY_SERVER_TOKEN = "server_fcm_token"
     private const val KEY_REGISTERED_AT = "server_fcm_registered_at_v2"
@@ -144,7 +145,7 @@ object BookingAlerts {
         if (!loggedIn(ctx) || p.getBoolean(KEY_STAFF, false) != staff) {
             grantGeneration.incrementAndGet()
             clearGrant(ctx)
-            p.edit().remove(KEY_SEEN).remove(KEY_PRIMED).apply()
+            p.edit().remove(KEY_SEEN).remove(KEY_CHANGE_SEEN).remove(KEY_PRIMED).apply()
         }
         p.edit().putBoolean(KEY_ACTIVE, true).putBoolean(KEY_STAFF, staff).apply()
         createChannel(ctx)
@@ -163,7 +164,7 @@ object BookingAlerts {
         val ctx = context.applicationContext
         val wasEnabled = enabled(ctx)
         val edit = prefs(ctx).edit().putBoolean(KEY_ENABLED, value)
-        if (!wasEnabled && value) edit.remove(KEY_SEEN).remove(KEY_PRIMED)
+        if (!wasEnabled && value) edit.remove(KEY_SEEN).remove(KEY_CHANGE_SEEN).remove(KEY_PRIMED)
         edit.apply()
         if (value && loggedIn(ctx)) {
             start(ctx)
@@ -193,11 +194,12 @@ object BookingAlerts {
         } catch (_: Exception) { }
     }
 
+    @Synchronized
     fun markLoggedOut(context: Context) {
         val ctx = context.applicationContext
         grantGeneration.incrementAndGet()
         prefs(ctx).edit().putBoolean(KEY_ACTIVE, false).remove(KEY_SERVER_TOKEN)
-            .remove(KEY_REGISTERED_AT).remove(KEY_SEEN).remove(KEY_PRIMED).apply()
+            .remove(KEY_REGISTERED_AT).remove(KEY_SEEN).remove(KEY_CHANGE_SEEN).remove(KEY_PRIMED).apply()
         safeWorkManager(ctx)?.cancelUniqueWork(WORK_NAME)
         NotificationManagerCompat.from(ctx).cancelAll()
     }
@@ -275,13 +277,68 @@ object BookingAlerts {
         post(context, id, "", "", "Thông báo thử", "Kiểm tra FCM HouseNail", false)
     }
 
+    fun receiveFcmChange(context: Context, id: String, date: String, version: Long, event: String) {
+        if (id.isBlank() || id.length > 120 || version < 1L ||
+            (event != "move" && event != "cancel") || !fcmServerRegistered(context)) return
+        val day = try {
+            LocalDate.parse(date)
+        } catch (_: java.time.format.DateTimeParseException) {
+            return
+        }
+        val ctx = context.applicationContext
+        val generation = grantGeneration.get()
+        grantQueue.execute {
+            if (generation != grantGeneration.get() || !fcmServerRegistered(ctx)) return@execute
+            val rows = try {
+                ApiClient().callArray("adminList", JSONArray().put(day.toString()).put(day.toString()))
+            } catch (_: Exception) {
+                return@execute
+            }
+            val status = if (event == "cancel") "cancelled" else "active"
+            for (index in 0 until rows.length()) {
+                val booking = rows.optJSONObject(index) ?: continue
+                if (booking.optString("id") != id || booking.optString("date") != day.toString() ||
+                    booking.optLong("version", -1L) != version || booking.optString("status") != status) continue
+                postVerifiedChange(ctx, booking, event, version, generation)
+                break
+            }
+        }
+    }
+
+    @Synchronized
+    private fun postVerifiedChange(context: Context, booking: JSONObject, event: String, version: Long, generation: Long) {
+        if (generation != grantGeneration.get() || !fcmServerRegistered(context) || !canNotify(context)) return
+        val id = booking.optString("id")
+        val key = "$event:$id:$version"
+        val p = prefs(context)
+        val seen = try {
+            JSONArray(p.getString(KEY_CHANGE_SEEN, "[]") ?: "[]")
+        } catch (_: org.json.JSONException) {
+            JSONArray()
+        }
+        if ((0 until seen.length()).any { seen.optString(it) == key }) return
+        val recent = JSONArray()
+        for (index in maxOf(0, seen.length() - 99) until seen.length()) {
+            recent.put(seen.optString(index))
+        }
+        recent.put(key)
+        p.edit().putString(KEY_CHANGE_SEEN, recent.toString()).apply()
+        post(context, id, booking.optString("date"), booking.optString("time"),
+            booking.optString("name"), booking.optString("service"), false, event)
+    }
+
     private fun post(
         context: Context, id: String, date: String, time: String,
-        name: String, service: String, summary: Boolean
+        name: String, service: String, summary: Boolean, event: String = "new"
     ) {
         if (!canNotify(context)) return
         createChannel(context)
-        val title = if (summary) "HouseNail · Nhiều lịch hẹn mới" else "HouseNail · Lịch hẹn mới"
+        val title = when {
+            summary -> "HouseNail · Nhiều lịch hẹn mới"
+            event == "move" -> "HouseNail · Khách đổi lịch"
+            event == "cancel" -> "HouseNail · Lịch hẹn đã hủy"
+            else -> "HouseNail · Lịch hẹn mới"
+        }
         val detail = if (summary) name else
             listOf(name.take(48).ifBlank { "Khách hàng" }, service.take(54), date, time)
                 .filter { it.isNotBlank() }.joinToString(" · ")
@@ -291,7 +348,7 @@ object BookingAlerts {
             putExtra("hn_booking_date", date)
             putExtra("hn_booking_id", id)
         }
-        val notificationId = ("new:" + id).hashCode() and Int.MAX_VALUE
+        val notificationId = "$event:$id".hashCode() and Int.MAX_VALUE
         val pi = PendingIntent.getActivity(
             context, notificationId, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
