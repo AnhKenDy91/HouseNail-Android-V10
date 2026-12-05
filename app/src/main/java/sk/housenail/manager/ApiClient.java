@@ -26,8 +26,8 @@ final class ApiClient {
 
     String verifyOwnerSession() throws Exception {
         JSONObject response = authAction("session");
-        if (!response.optBoolean("ok", false) || response.optString("email", "").isEmpty()) {
-            throw new AuthException();
+        if (!Boolean.TRUE.equals(response.opt("ok")) || !(response.opt("email") instanceof String) || response.optString("email", "").trim().isEmpty()) {
+            throw new Exception("Máy chủ chưa xác nhận phiên đăng nhập. Sẽ tự thử lại.");
         }
         String role = response.optString("role", "");
         if (!("owner".equals(role) || "staff".equals(role))) {
@@ -39,7 +39,7 @@ final class ApiClient {
     boolean logoutOwnerSession() {
         try {
             JSONObject response = authAction("logout");
-            return response.optBoolean("ok", false);
+            return Boolean.TRUE.equals(response.opt("ok"));
         } catch (Exception ignored) {
             return false;
         }
@@ -79,11 +79,14 @@ final class ApiClient {
             InputStream is = code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream();
             text = readAll(is);
             ensureCurrentCookie(requestCookie);
-            storeRenewedCookie(conn, requestCookie);
+            JSONObject checked = new JSONObject(text);
+            if (code >= 200 && code < 300 && Boolean.TRUE.equals(checked.opt("ok")) && checked.has("result")) {
+                storeRenewedCookie(conn, requestCookie);
+            }
         } finally { conn.disconnect(); }
 
         JSONObject envelope = new JSONObject(text);
-        if (!envelope.optBoolean("ok", false)) {
+        if (code < 200 || code >= 300 || !Boolean.TRUE.equals(envelope.opt("ok"))) {
             String reason = envelope.optString("error", "Máy chủ từ chối yêu cầu.");
             String codeText = envelope.optString("code", "");
             throw new Exception("API " + action + " (HTTP " + code + "): " + reason + (codeText.isEmpty() ? "" : " [" + codeText + "]"));
@@ -124,7 +127,7 @@ final class ApiClient {
             if (type == null || !type.toLowerCase(java.util.Locale.ROOT).contains("application/json"))
                 throw new Exception("Máy chủ trả dữ liệu không hợp lệ.");
             JSONObject reply = new JSONObject(readAll(code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream()));
-            if (code < 200 || code >= 300 || !reply.optBoolean("ok", false))
+            if (code < 200 || code >= 300 || !Boolean.TRUE.equals(reply.opt("ok")))
                 throw new Exception(reply.optString("error", "Máy chủ từ chối yêu cầu."));
             storeRenewedCookie(conn, requestCookie);
             return reply;
@@ -178,8 +181,12 @@ final class ApiClient {
             InputStream is = code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream();
             String text = readAll(is);
             ensureCurrentCookie(requestCookie);
+            JSONObject reply = new JSONObject(text);
+            if (code != 200 || !Boolean.TRUE.equals(reply.opt("ok"))) {
+                throw new Exception("Chưa xác nhận được phiên HouseNail (HTTP " + code + ").");
+            }
             storeRenewedCookie(conn, requestCookie);
-            return new JSONObject(text);
+            return reply;
         } finally { conn.disconnect(); }
     }
 

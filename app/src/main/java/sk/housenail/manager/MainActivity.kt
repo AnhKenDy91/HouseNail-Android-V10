@@ -159,7 +159,6 @@ class MainActivity : ComponentActivity() {
     private var editorPhone by mutableStateOf("")
     private var editorEmail by mutableStateOf("")
     private var editorNote by mutableStateOf("")
-    private var editorConsent by mutableStateOf(false)
     private var editorGuests by mutableStateOf(1)
     private var editorGuestLimit by mutableStateOf(1)
     private var editorNeedsVerification by mutableStateOf(false)
@@ -483,6 +482,18 @@ class MainActivity : ComponentActivity() {
 
     private fun openLogin() {
         authenticated = false
+        editorRequestGeneration++
+        editorOpen = false
+        editorMoving = null
+        editorServices = emptyList()
+        editorSlots = emptyList()
+        editorBusy = false
+        editorSlotsBusy = false
+        editorName = ""
+        editorPhone = ""
+        editorEmail = ""
+        editorNote = ""
+        printedCodeToBind = null
         dayLoading = false
         dayRequestActive = false
         bookingLoadGeneration++
@@ -1037,7 +1048,6 @@ class MainActivity : ComponentActivity() {
         editorPhone = ""
         editorEmail = ""
         editorNote = ""
-        editorConsent = false
         editorGuests = 1
         editorGuestLimit = 1
         editorNeedsVerification = false
@@ -1045,6 +1055,7 @@ class MainActivity : ComponentActivity() {
         editorBusy = false
         editorRequestId = UUID.randomUUID().toString()
         editorOpen = true
+        val generation = editorRequestGeneration
         if (moving == null) {
             lifecycleScope.launch(Dispatchers.IO) {
                 try {
@@ -1052,13 +1063,13 @@ class MainActivity : ComponentActivity() {
                     val rows = config.optJSONArray("services") ?: JSONArray()
                     val services = (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }
                     withContext(Dispatchers.Main) {
-                        if (editorOpen && editorMoving == null && editorServiceId.isBlank()) {
+                        if (editorOpen && generation == editorRequestGeneration && editorMoving == null && editorServiceId.isBlank()) {
                             editorServices = services
                             editorGuestLimit = guestLimit(config)
                         }
                     }
                 } catch (e: Exception) {
-                    withContext(Dispatchers.Main) { editorError = e.message ?: "Không tải được dịch vụ." }
+                    withContext(Dispatchers.Main) { if (editorOpen && generation == editorRequestGeneration) editorError = e.message ?: "Không tải được dịch vụ." }
                 }
             }
         } else loadEditorSlots()
@@ -1130,8 +1141,8 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (moving == null && (minutes <= 0 || editorGuests > editorGuestLimit)) return
-        if (moving == null && (name.length < 2 || normalizePhone(phone) == null || !editorConsent)) {
-            editorError = "Nhập tên và số điện thoại hợp lệ, đồng thời xác nhận khách đồng ý lưu thông tin."
+        if (moving == null && (name.length < 2 || normalizePhone(phone) == null)) {
+            editorError = "Nhập tên và số điện thoại hợp lệ."
             return
         }
         editorBusy = true
@@ -1141,6 +1152,9 @@ class MainActivity : ComponentActivity() {
         val time = editorTime
         val action: String
         val args: JSONArray
+        val generation = editorRequestGeneration
+        val expectedService = editorServiceId
+        val expectedGuests = if (moving == null) editorGuests else moving.optInt("guestCount", 1)
         if (moving != null) {
             action = "adminEdit"
             args = JSONArray().put(moving.optString("id")).put("move").put(day).put(time).put(moving.optInt("version"))
@@ -1149,7 +1163,7 @@ class MainActivity : ComponentActivity() {
             val payload = JSONObject().apply {
                 put("serviceId", editorServiceId); put("date", day); put("time", time)
                 put("name", name); put("phone", phone); put("email", editorEmail.trim())
-                put("note", editorNote); put("guestCount", editorGuests); put("privacyAccepted", editorConsent)
+                put("note", editorNote); put("guestCount", editorGuests); put("privacyAccepted", false)
                 put("expectedServiceMinutes", minutes)
                 put("website", ""); put("lang", "vi"); put("requestId", editorRequestId)
             }
@@ -1157,8 +1171,18 @@ class MainActivity : ComponentActivity() {
         }
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                api.call(action, args)
+                val receipt = api.call(action, args)
+                val id = receipt.opt("id") as? String
+                if (id.isNullOrBlank() || receipt.optString("date") != day || receipt.optString("time") != time ||
+                    receipt.optInt("guestCount", -1) != expectedGuests ||
+                    (!receipt.isNull("serviceId") && receipt.optString("serviceId") != expectedService) ||
+                    (!receipt.isNull("status") && receipt.optString("status") != "active") ||
+                    (moving == null && receipt.opt("ok") != true) ||
+                    (moving != null && id != moving.optString("id"))) {
+                    error("Chưa xác nhận được lịch đã lưu. Hãy kiểm tra danh sách lịch.")
+                }
                 withContext(Dispatchers.Main) {
+                    if (!authenticated || !editorOpen || generation != editorRequestGeneration) return@withContext
                     editorOpen = false
                     editorMoving = null
                     selectedBooking = null
@@ -1168,6 +1192,7 @@ class MainActivity : ComponentActivity() {
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
+                    if (!authenticated || !editorOpen || generation != editorRequestGeneration) return@withContext
                     editorNeedsVerification = true
                     selectCalendarDay(date)
                     reloadDay()
@@ -1175,7 +1200,7 @@ class MainActivity : ComponentActivity() {
                         " Đóng bảng và kiểm tra danh sách trước khi thử lần nữa."
                 }
             } finally {
-                withContext(Dispatchers.Main) { editorBusy = false }
+                withContext(Dispatchers.Main) { if (generation == editorRequestGeneration) editorBusy = false }
             }
         }
     }
@@ -1184,7 +1209,7 @@ class MainActivity : ComponentActivity() {
     private fun BookingEditor(p: Palette) {
         val moving = editorMoving
         val canSave = !editorBusy && !editorNeedsVerification && !editorSlotsBusy && editorTime in editorSlots &&
-            (moving != null || (editorName.trim().length >= 2 && normalizePhone(editorPhone) != null && editorConsent))
+            (moving != null || (editorName.trim().length >= 2 && normalizePhone(editorPhone) != null))
         Dialog(onDismissRequest = { if (!editorBusy) editorOpen = false },
             properties = DialogProperties(usePlatformDefaultWidth = false)) {
             Surface(Modifier.fillMaxWidth(.96f).fillMaxHeight(.88f),
@@ -1216,6 +1241,7 @@ class MainActivity : ComponentActivity() {
                                 FilterChip(
                                     selected = editorServiceId == id,
                                     onClick = { editorServiceId = id; loadEditorSlots() },
+                                    enabled = !editorBusy && !editorNeedsVerification,
                                     label = { Text(name + " · " + service.optInt("minutes") + " phút") }
                                 )
                             }
@@ -1225,7 +1251,7 @@ class MainActivity : ComponentActivity() {
                                 editorDate = LocalDate.of(year, month + 1, dayOfMonth)
                                 loadEditorSlots()
                             }, editorDate.year, editorDate.monthValue - 1, editorDate.dayOfMonth).show()
-                        }, modifier = Modifier.fillMaxWidth()) {
+                        }, enabled = !editorBusy && !editorNeedsVerification, modifier = Modifier.fillMaxWidth()) {
                             Icon(Icons.Default.CalendarMonth, null)
                             Spacer(Modifier.width(8.dp))
                             Text(editorDate.format(DateTimeFormatter.ofPattern("dd/MM/yyyy")))
@@ -1249,24 +1275,19 @@ class MainActivity : ComponentActivity() {
                             horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                             editorSlots.forEach { slot ->
                                 FilterChip(selected = editorTime == slot, onClick = { editorTime = slot },
-                                    label = { Text(slot) })
+                                    enabled = !editorBusy && !editorNeedsVerification, label = { Text(slot) })
                             }
                         }
-                        TextButton(onClick = { loadEditorSlots() }) { Text("Tải lại giờ trống") }
+                        TextButton(onClick = { loadEditorSlots() }, enabled = !editorBusy && !editorNeedsVerification) { Text("Tải lại giờ trống") }
                         if (moving == null) {
-                            OutlinedTextField(editorName, { editorName = it }, label = { Text("Tên khách") },
+                            OutlinedTextField(editorName, { editorName = it }, enabled = !editorBusy && !editorNeedsVerification, label = { Text("Tên khách") },
                                 singleLine = true, modifier = Modifier.fillMaxWidth())
-                            OutlinedTextField(editorPhone, { editorPhone = it }, label = { Text("Số điện thoại") },
+                            OutlinedTextField(editorPhone, { editorPhone = it }, enabled = !editorBusy && !editorNeedsVerification, label = { Text("Số điện thoại") },
                                 singleLine = true, modifier = Modifier.fillMaxWidth())
-                            OutlinedTextField(editorEmail, { editorEmail = it }, label = { Text("Email (không bắt buộc)") },
+                            OutlinedTextField(editorEmail, { editorEmail = it }, enabled = !editorBusy && !editorNeedsVerification, label = { Text("Email (không bắt buộc)") },
                                 singleLine = true, modifier = Modifier.fillMaxWidth())
-                            OutlinedTextField(editorNote, { editorNote = it }, label = { Text("Ghi chú") },
+                            OutlinedTextField(editorNote, { editorNote = it }, enabled = !editorBusy && !editorNeedsVerification, label = { Text("Ghi chú") },
                                 maxLines = 4, modifier = Modifier.fillMaxWidth())
-                            Row(verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.clickable { editorConsent = !editorConsent }) {
-                                Checkbox(checked = editorConsent, onCheckedChange = { editorConsent = it })
-                                Text("Khách đồng ý lưu thông tin đặt lịch", fontSize = 12.sp, color = p.ink)
-                            }
                         }
                         if (editorError.isNotBlank()) Text(editorError, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
                     }

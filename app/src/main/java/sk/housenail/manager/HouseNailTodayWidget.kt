@@ -37,7 +37,7 @@ class HouseNailTodayWidget : AppWidgetProvider() {
             }
             val now = LocalTime.now(salonZone)
             val next = today.asSequence().filter {
-                it.optString("status") !in setOf("cancelled", "completed") &&
+                it.optString("status").lowercase(java.util.Locale.ROOT) == "active" &&
                     it.optString("attendanceOutcome") != "no_show" &&
                     runCatching { LocalTime.parse(it.optString("endTime")) > now }.getOrDefault(false)
             }.map { it.optString("time") }.filter { it.isNotBlank() }.minOrNull().orEmpty()
