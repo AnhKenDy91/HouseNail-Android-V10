@@ -3371,6 +3371,89 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
+    private fun LoginOtpSettings(p: Palette) {
+        var policy by remember { mutableStateOf<JSONObject?>(null) }
+        var web by remember { mutableStateOf(false) }
+        var app by remember { mutableStateOf(false) }
+        var busy by remember { mutableStateOf(false) }
+        var message by remember { mutableStateOf<String?>(null) }
+        var refresh by remember { mutableIntStateOf(0) }
+        val scope = rememberCoroutineScope()
+        val keys = listOf("registerOtp", "loginOtp", "appLoginOtp", "bookingOtp", "resetSms", "resetEmail", "resetOwner")
+        fun supported(value: JSONObject?): Boolean =
+            value != null && value.optString("otpPolicyVersion") == "r38" &&
+                value.optString("revision").isNotBlank() && keys.all { value.opt(it) is Boolean }
+        fun applyPolicy(value: JSONObject) {
+            policy = value
+            web = value.optBoolean("loginOtp")
+            app = value.optBoolean("appLoginOtp")
+        }
+        LaunchedEffect(refresh) {
+            if (!authenticated || staffAccount) return@LaunchedEffect
+            busy = true
+            message = null
+            try {
+                val value = withContext(Dispatchers.IO) { api.call("adminCustomerSecurity", JSONArray()) }
+                if (authenticated && !staffAccount) applyPolicy(value)
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: ApiClient.AuthException) { policy = null; openLogin() }
+            catch (e: Exception) { policy = null; message = e.message ?: "Không đọc được OTP." }
+            finally { busy = false }
+        }
+        SettingsGroup(p, "OTP đăng nhập của khách") {
+            if (supported(policy)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("OTP đăng nhập web", modifier = Modifier.weight(1f))
+                    Switch(checked = web, enabled = !busy, onCheckedChange = { web = it })
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("OTP đăng nhập app khách", modifier = Modifier.weight(1f))
+                    Switch(checked = app, enabled = !busy, onCheckedChange = { app = it })
+                }
+                Button(onClick = {
+                    val previous = policy
+                    if (authenticated && !staffAccount && !busy && supported(previous) && previous != null) {
+                        val requestedWeb = web
+                        val requestedApp = app
+                        val payload = JSONObject().put("revision", previous.getString("revision"))
+                            .put("previousBookingOtp", previous.getBoolean("bookingOtp"))
+                        keys.forEach { payload.put(it, previous.getBoolean(it)) }
+                        payload.put("loginOtp", requestedWeb).put("appLoginOtp", requestedApp)
+                        busy = true
+                        message = null
+                        scope.launch {
+                            try {
+                                var uncertain = false
+                                try {
+                                    withContext(Dispatchers.IO) { api.call("adminSetCustomerSecurity", JSONArray().put(payload)) }
+                                } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                                catch (e: ApiClient.AuthException) { throw e }
+                                catch (_: Exception) { uncertain = true }
+                                val verified = withContext(Dispatchers.IO) { api.call("adminCustomerSecurity", JSONArray()) }
+                                if (authenticated && !staffAccount) {
+                                    applyPolicy(verified)
+                                    message = if (!uncertain && supported(verified) && web == requestedWeb && app == requestedApp)
+                                        "Đã lưu OTP đăng nhập." else "Đã tải lại cấu hình máy chủ; hãy kiểm tra trạng thái."
+                                }
+                            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                            catch (_: ApiClient.AuthException) { policy = null; openLogin() }
+                            catch (_: Exception) { policy = null; message = "Chưa xác nhận được cài đặt. Hãy tải lại." }
+                            finally { busy = false }
+                        }
+                    }
+                }, enabled = !busy && (web != policy?.optBoolean("loginOtp") || app != policy?.optBoolean("appLoginOtp"))) {
+                    Text("Lưu OTP đăng nhập")
+                }
+            } else if (!busy) {
+                Text("Máy chủ chưa hỗ trợ OTP riêng hoặc chưa xác minh được cấu hình.", color = p.secondary)
+            }
+            TextButton(onClick = { refresh++ }, enabled = !busy) { Text("Tải lại OTP đăng nhập") }
+            if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            message?.let { Text(it, color = p.secondary) }
+        }
+    }
+
+    @Composable
     private fun MoreScreen(p: Palette) {
         var confirmLogout by remember { mutableStateOf(false) }
         var newBookingAlertsEnabled by remember { mutableStateOf(BookingAlerts.enabled(this@MainActivity)) }
@@ -3495,6 +3578,7 @@ class MainActivity : ComponentActivity() {
                         modifier = Modifier.fillMaxWidth()) { Text("Tải lại số dư và trạng thái") }
                 }
             }
+            if (authenticated && !staffAccount) item { LoginOtpSettings(p) }
             item {
                 SettingsGroup(p, "Kích hoạt tin nhắn OTP") {
                     Row(verticalAlignment = Alignment.CenterVertically) {
