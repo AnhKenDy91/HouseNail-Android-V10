@@ -141,12 +141,15 @@ class MainActivity : ComponentActivity() {
     }
     private var reportPeriod by mutableStateOf("Tháng")
     private var reportAnchor by mutableStateOf(LocalDate.now(zone))
+    private var reportCustom by mutableStateOf<Pair<LocalDate, LocalDate>?>(null)
+    private var reportTab by mutableStateOf("Tổng quan")
+    private var pendingReportExport: String? = null
     private var reportRows by mutableStateOf<List<JSONObject>>(emptyList())
     private var reportVisits by mutableStateOf<ServiceVisitSummary?>(null)
     private var reportVisitError by mutableStateOf("")
     private var reportGeneration = 0
     private var insightGeneration = 0
-    private var reportRange: Pair<String, LocalDate>? = null
+    private var reportRange: Pair<LocalDate, LocalDate>? = null
     private var reportBusy by mutableStateOf(false)
     private var reportError by mutableStateOf("")
     private var reportSelected by mutableStateOf<String?>(null)
@@ -517,6 +520,11 @@ class MainActivity : ComponentActivity() {
         reportGeneration++
         insightGeneration++
         reportRange = null
+        pendingReportExport = null
+        reportCustom = null
+        reportPeriod = "Tháng"
+        reportAnchor = LocalDate.now(zone)
+        reportTab = "Tổng quan"
         reportRows = emptyList()
         insightRows = emptyList()
         reportVisits = null
@@ -587,6 +595,27 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == 4104) {
+            val csv = pendingReportExport
+            pendingReportExport = null
+            val uri = data?.data
+            if (resultCode == Activity.RESULT_OK && uri != null && csv != null && authenticated && !staffAccount) {
+                lifecycleScope.launch {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            check(api.verifyOwnerSession() == "owner")
+                            requireNotNull(contentResolver.openOutputStream(uri, "wt")).use {
+                                it.write(csv.toByteArray(Charsets.UTF_8))
+                            }
+                        }
+                        toast("Đã xuất báo cáo CSV.")
+                    } catch (_: Exception) {
+                        toast("Chưa xuất được báo cáo.")
+                    }
+                }
+            }
+            return
+        }
         if (requestCode == 4103) {
             authenticating = false
             if (resultCode == Activity.RESULT_OK) {
@@ -2466,8 +2495,15 @@ class MainActivity : ComponentActivity() {
 
     private data class ServiceVisitSummary(
         val total: Int, val viaBooking: Int, val direct: Int, val points: Int,
-        val repeatCustomers: Int, val knownPeople: Int?, val unknownPeopleVisits: Int?
+        val repeatCustomers: Int, val knownPeople: Int?, val unknownPeopleVisits: Int?,
+        val from: String, val to: String, val items: List<JSONObject>,
+        val repeatPhones: Set<String>, val newCards: List<JSONObject>?,
+        val services: List<JSONObject>?, val hourly: List<JSONObject>?,
+        val reconciliationCandidates: List<JSONObject>, val recoveredCount: Int
     )
+
+    private fun reportJsonRows(array: JSONArray?): List<JSONObject>? =
+        array?.let { values -> (0 until values.length()).map { values.getJSONObject(it) } }
 
     // Keep booking-only statistics distinct from the authoritative service-visit ledger.
     // Never substitute zero walk-ins or points when the ledger cannot be loaded.
@@ -2479,7 +2515,7 @@ class MainActivity : ComponentActivity() {
         val total = visits.getInt("total")
         val via = visits.getInt("bookingCount")
         val direct = visits.getInt("outsideCount")
-        val points = visits.getInt("points")
+        val suppliedPoints = if (visits.isNull("points")) null else visits.getInt("points")
         val bookingIds = bookings.filter { it.completed() && !it.cancelled() && !it.noShow() }
             .map { "booking:" + it.optString("id") }.toSet()
         val visitIds = HashSet<String>()
@@ -2499,7 +2535,9 @@ class MainActivity : ComponentActivity() {
             }
             countedPoints += item.getInt("points").toLong()
         }
+        val points = suppliedPoints ?: countedPoints.toInt().also { require(it.toLong() == countedPoints) }
         require(report.getString("from") == from && report.getString("to") == to &&
+            visits.getString("from") == from && visits.getString("to") == to &&
             totals.getInt("bookings") == bookings.size &&
             totals.getInt("completed") == via && total == items.length() &&
             via == bookedVisitIds.size && direct >= 0 && total == via + direct &&
@@ -2507,48 +2545,91 @@ class MainActivity : ComponentActivity() {
             "Dữ liệu báo cáo đang thay đổi. Hãy tải lại."
         }
         val repeatPhones = visits.getJSONArray("repeatPhones")
-        val repeat = (0 until repeatPhones.length()).map { repeatPhones.getString(it) }.toSet().size
-        return ServiceVisitSummary(total, via, direct, points, repeat,
+        val repeat = (0 until repeatPhones.length()).map { repeatPhones.getString(it) }.toSet()
+        return ServiceVisitSummary(total, via, direct, points, repeat.size,
             if (visits.isNull("knownPeople")) null else visits.optInt("knownPeople"),
-            if (visits.isNull("unknownPeopleVisits")) null else visits.optInt("unknownPeopleVisits"))
+            if (visits.isNull("unknownPeopleVisits")) null else visits.optInt("unknownPeopleVisits"),
+            from, to, requireNotNull(reportJsonRows(items)), repeat,
+            reportJsonRows(report.optJSONObject("membership")?.optJSONArray("newCards")),
+            reportJsonRows(report.optJSONArray("services")), reportJsonRows(report.optJSONArray("hourly")),
+            reportJsonRows(visits.optJSONArray("reconciliationCandidates")).orEmpty(),
+            visits.optInt("recoveredCount", 0))
     }
 
-    private fun loadReport(period: String, anchor: LocalDate) {
+    private fun loadReport(range: Pair<LocalDate, LocalDate>) {
         val generation = ++reportGeneration
-        val range = period to anchor
         if (range != reportRange) reportRows = emptyList()
         reportRange = range
         reportBusy = true
         reportError = ""
         reportVisits = null
         reportVisitError = ""
-        val start = when(period) {
-            "Tuần" -> anchor.minusDays(anchor.dayOfWeek.value.toLong() - 1)
-            "Năm" -> anchor.withDayOfYear(1)
-            else -> anchor.withDayOfMonth(1)
-        }
-        val end = when(period) {
-            "Tuần" -> start.plusDays(6)
-            "Năm" -> start.plusYears(1).minusDays(1)
-            else -> start.plusMonths(1).minusDays(1)
-        }
+        val (start, end) = range
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                val arr = api.callArray("adminList",JSONArray().put(start.format(dayFmt)).put(end.format(dayFmt)))
-                val data = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+                check(api.verifyOwnerSession() == "owner") { "Chỉ chủ tiệm được xem báo cáo." }
+                val from = start.format(dayFmt)
+                val to = end.format(dayFmt)
+                val arr = api.callArray("adminList", JSONArray().put(from).put(to))
+                val data = reportFilter("Tổng lịch", requireNotNull(reportJsonRows(arr)), false)
+                    .filter { it.optString("date") in from..to }
+                val summary = loadServiceVisitSummary(from, to, data)
                 withContext(Dispatchers.Main) {
-                    if (generation == reportGeneration && authenticated && reportPeriod == period && reportAnchor == anchor) reportRows = data
-                }
-                val served = runCatching { loadServiceVisitSummary(start.format(dayFmt), end.format(dayFmt), data) }
-                withContext(Dispatchers.Main) {
-                    if (generation == reportGeneration && authenticated && reportPeriod == period && reportAnchor == anchor) {
-                        reportVisits = served.getOrNull()
-                        reportVisitError = if (served.isFailure) "Chưa đồng bộ được sổ lượt phục vụ. Hãy tải lại." else ""
+                    if (generation == reportGeneration && authenticated && !staffAccount &&
+                        reportRange == range) {
+                        reportRows = data
+                        reportVisits = summary
                     }
                 }
+            } catch (_: ApiClient.AuthException) {
+                withContext(Dispatchers.Main) { if (generation == reportGeneration) openLogin() }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) { if (generation == reportGeneration) reportError = e.message ?: "Không tải được báo cáo." }
             } finally { withContext(Dispatchers.Main) { if (generation == reportGeneration) reportBusy = false } }
+        }
+    }
+
+    private fun exportReport128(summary: ServiceVisitSummary, bookings: List<JSONObject>) {
+        if (!authenticated || staffAccount || reportBusy || reportError.isNotBlank() || pendingReportExport != null) return
+        val rows = mutableListOf(
+            listOf("HouseNail", summary.from, summary.to),
+            listOf("Tổng lượt phục vụ", "Qua đặt lịch", "Đến trực tiếp", "Tổng đặt lịch", "Khách quay lại"),
+            listOf(summary.total.toString(), summary.viaBooking.toString(), summary.direct.toString(), bookings.size.toString(), summary.repeatCustomers.toString()),
+            emptyList(),
+            listOf("Ngày", "Giờ", "Tên khách", "Số điện thoại", "Dịch vụ", "Nguồn", "Điểm")
+        )
+        summary.items.forEach { v ->
+            rows.add(listOf("date", "time", "name", "phone", "service", "source", "points").map { v.optString(it, "") })
+        }
+        rows.add(emptyList())
+        rows.add(listOf("Ngày", "Giờ", "Tên khách", "Số điện thoại", "Dịch vụ", "Trạng thái"))
+        bookings.forEach { b ->
+            rows.add(listOf("date", "time", "name", "phone", "service").map { b.optString(it, "") } + bookingCategory(b))
+        }
+        rows.add(emptyList())
+        rows.add(listOf("Ngày", "Giờ", "Tên thẻ", "Số điện thoại"))
+        summary.newCards?.forEach { card -> rows.add(listOf("date", "time", "name", "phone").map { card.optString(it, "") }) }
+        rows.add(emptyList())
+        rows.add(listOf("Ngày", "Lịch đặt", "Qua lịch", "Trực tiếp", "Phục vụ", "Không đến"))
+        val bookingDays = bookings.groupBy { it.optString("date") }
+        val visitDays = summary.items.groupBy { it.optString("date") }
+        (bookingDays.keys + visitDays.keys).sortedDescending().forEach { day ->
+            val booked = bookingDays[day].orEmpty()
+            val served = visitDays[day].orEmpty()
+            val via = served.count { it.optString("source") == "booking" }
+            rows.add(listOf(day, booked.size.toString(), via.toString(), (served.size - via).toString(),
+                served.size.toString(), booked.count { it.noShow() && !it.cancelled() }.toString()))
+        }
+        pendingReportExport = "\uFEFF" + rows.joinToString("\r\n") { row -> row.joinToString(",") { Manager128Policy.csvCell(it) } }
+        try {
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "text/csv"
+                putExtra(Intent.EXTRA_TITLE, "HouseNail_BaoCao_${summary.from}_${summary.to}.csv")
+            }, 4104)
+        } catch (_: Exception) {
+            pendingReportExport = null
+            toast("Không mở được trình lưu báo cáo.")
         }
     }
 
@@ -2664,11 +2745,13 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun Reports(p: Palette) {
-        LaunchedEffect(reportPeriod,reportAnchor,reportRefresh) { loadReport(reportPeriod,reportAnchor) }
-        val categories=listOf("Tổng lịch","Hoàn thành","Đã hủy","Không đến","Chưa hoàn thành","Khách duy nhất")
+        val range = Manager128Policy.range(reportPeriod, reportAnchor, reportCustom)
+        LaunchedEffect(range, reportRefresh) { loadReport(range) }
+        val categories = listOf("Tổng lịch", "Hoàn thành", "Đã hủy", "Không đến", "Chưa hoàn thành", "Khách duy nhất")
         var now by remember { mutableStateOf(java.time.LocalDateTime.now(zone)) }
         LaunchedEffect(Unit) { while (true) { now = java.time.LocalDateTime.now(zone); delay(60_000L) } }
-        val verified = reportRange == (reportPeriod to reportAnchor) && !reportBusy && reportError.isBlank() && reportVisits != null
+        val summary = reportVisits
+        val verified = reportRange == range && !reportBusy && reportError.isBlank() && summary != null
         val pending = reportFilter("Chưa hoàn thành", reportRows, false)
         val remaining = pending.filter {
             Manager128Policy.isRemaining(it.optString("date"), it.optString("endTime"),
@@ -2678,112 +2761,296 @@ class MainActivity : ComponentActivity() {
             Manager128Policy.bookingEnd(it.optString("date"), it.optString("endTime"))?.let { end -> end < now } == true
         }.sortedBy { it.optString("date") + it.optString("time") }
         val metrics = remember(reportRows, remaining, attention) {
-            categories.associateWith { reportFilter(it,reportRows,false) } +
+            categories.associateWith { reportFilter(it, reportRows, false) } +
                 mapOf("Lịch hẹn còn lại trong tháng" to remaining, "Cần kiểm tra" to attention)
         }
-        val completed=metrics["Hoàn thành"].orEmpty()
-        val counts=remember(completed) { completed.groupBy{it.optString("date")}.toSortedMap() }
-        val maxDaily=remember(counts) { counts.values.maxOfOrNull { it.size }?.coerceAtLeast(1) ?: 1 }
-        val label=when(reportPeriod){
-            "Tuần" -> reportAnchor.format(DateTimeFormatter.ofPattern("'Tuần' ww · MMMM yyyy",Locale("vi","VN")))
-            "Năm" -> reportAnchor.year.toString()
-            else -> reportAnchor.format(DateTimeFormatter.ofPattern("MMMM yyyy",Locale("vi","VN")))
+        val completed = metrics["Hoàn thành"].orEmpty()
+        val visits = summary?.items.orEmpty()
+        val returning = visits.filter { normalizePhone(it.optString("phone")) in summary?.repeatPhones.orEmpty() }
+        val returningCustomers = returning.sortedByDescending { it.optString("date") + it.optString("time") }
+            .distinctBy { normalizePhone(it.optString("phone")) }
+        val pointsVisits = visits.filter { it.optInt("points") > 0 }
+        val identifiedPoints = pointsVisits.filter { normalizePhone(it.optString("phone")) != null }
+        val visitMetrics = mapOf(
+            "Tổng lượt phục vụ" to visits, "Qua đặt lịch" to visits.filter { it.optString("source") == "booking" },
+            "Đến trực tiếp" to visits.filter { it.optString("source") != "booking" },
+            "Khách quay lại" to returningCustomers, "Lượt khách quay lại" to returning,
+            "Thẻ tạo mới" to summary?.newCards.orEmpty(), "Điểm trên lượt phục vụ" to pointsVisits,
+            "Lượt có tích điểm" to pointsVisits, "Khách có tích điểm" to identifiedPoints
+        )
+        var search by remember(reportSelected) { mutableStateOf("") }
+        var customStart by remember(range) { mutableStateOf(range.first) }
+        var customEnd by remember(range) { mutableStateOf(range.second) }
+        var reconcile by remember { mutableStateOf<Pair<String, String>?>(null) }
+        var reconcileLabel by remember { mutableStateOf("") }
+        var reconcileBusy by remember { mutableStateOf(false) }
+        var reconcileError by remember { mutableStateOf("") }
+        val scope = rememberCoroutineScope()
+        fun chooseDate(date: LocalDate, change: (LocalDate) -> Unit) {
+            DatePickerDialog(this@MainActivity, { _, y, m, d -> change(LocalDate.of(y, m + 1, d)) },
+                date.year, date.monthValue - 1, date.dayOfMonth).show()
         }
-        LazyColumn(contentPadding=PaddingValues(16.dp),verticalArrangement=Arrangement.spacedBy(18.dp)) {
-            if(reportSelected!=null) {
-                val rows=reportSelected?.let { metrics[it] }.orEmpty()
-                if (reportSelected in listOf("Lịch hẹn còn lại trong tháng", "Cần kiểm tra") && !verified) {
-                    item { Text("Chưa xác minh được danh sách. Hãy quay lại và tải lại báo cáo.") }
-                } else {
-                    items(rows,key={it.optString("id")}) {
-                        Text(it.optString("date"), fontWeight = FontWeight.SemiBold, color = p.accent)
-                        BookingCard(p,it)
+        fun matches(row: JSONObject): Boolean = search.isBlank() ||
+            listOf("name", "phone", "service", "date").any { row.optString(it).contains(search.trim(), ignoreCase = true) }
+        fun move(offset: Long) {
+            reportAnchor = when (reportPeriod) {
+                "Ngày" -> reportAnchor.plusDays(offset)
+                "Tuần" -> reportAnchor.plusWeeks(offset)
+                "Năm" -> reportAnchor.plusYears(offset)
+                else -> reportAnchor.plusMonths(offset)
+            }
+        }
+        reconcile?.let { choice ->
+            AlertDialog(onDismissRequest = { reconcile = null }, title = { Text("Xác nhận cùng lượt phục vụ") },
+                text = { Text("$reconcileLabel · Chỉ ghép nếu chắc chắn là cùng một lần phục vụ. Điểm trên thẻ không thay đổi.") },
+                dismissButton = { TextButton(onClick = { reconcile = null }) { Text("Hủy") } },
+                confirmButton = { TextButton(enabled = verified && !reconcileBusy, onClick = {
+                    reconcile = null
+                    reconcileBusy = true
+                    reconcileError = ""
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                check(api.verifyOwnerSession() == "owner")
+                                api.call("adminLinkServiceVisit", JSONArray().put(choice.first).put(choice.second))
+                            }
+                            reportRefresh++
+                        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                        catch (_: ApiClient.AuthException) { openLogin() }
+                        catch (_: Exception) { reconcileError = "Chưa xác nhận được thao tác. Tải lại và kiểm tra trước khi thử lại." }
+                        finally { reconcileBusy = false }
+                    }
+                }) { Text("Ghép lượt") } })
+        }
+
+        LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            val selected = reportSelected
+            if (selected != null) {
+                if (!verified) item { Text("Chưa xác minh được danh sách. Hãy quay lại và tải lại báo cáo.") }
+                else {
+                    val source = metrics[selected] ?: visitMetrics[selected].orEmpty()
+                    val rows = source.filter(::matches).sortedBy { it.optString("date") + it.optString("time") }
+                    item {
+                        OutlinedTextField(search, { search = it }, label = { Text("Tên, số điện thoại, dịch vụ") },
+                            singleLine = true, modifier = Modifier.fillMaxWidth())
+                        Text("${rows.size} / ${source.size} bản ghi", color = p.secondary)
+                    }
+                    items(rows.size) { index ->
+                        val entry = rows[index]
+                        Text(entry.optString("date") + " · " + entry.optString("time"), fontWeight = FontWeight.SemiBold, color = p.accent)
+                        if (selected in metrics) BookingCard(p, entry)
+                        else VIPPanel(p) {
+                            Text(displayName(entry), fontWeight = FontWeight.SemiBold)
+                            Text(entry.optString("service", ""))
+                            Text(when (entry.optString("source")) {
+                                "booking" -> "Qua đặt lịch"
+                                "new_card" -> "Thẻ tạo mới"
+                                "recovered" -> "Đến trực tiếp · lượt cũ đã đối chiếu"
+                                else -> "Đến trực tiếp"
+                            }, color = p.secondary)
+                            if (!entry.isNull("points")) Text("${entry.optInt("points")} điểm")
+                            normalizePhone(entry.optString("phone"))?.let { phone ->
+                                TextButton(onClick = { screen = "customer-history:" + phone; reportSelected = null }) { Text("Hồ sơ khách") }
+                            }
+                        }
                     }
                 }
             } else {
                 item {
-                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
-                        .background(p.surface).padding(6.dp),
-                        horizontalArrangement=Arrangement.spacedBy(5.dp)) {
-                        listOf("Tuần","Tháng","Năm").forEach{ name ->
-                            Text(name,color=if(name==reportPeriod) (if(themeName=="mint") Color.White else Color.Black) else p.ink,
-                                textAlign=TextAlign.Center,fontSize=13.sp,
-                                modifier=Modifier.weight(1f).clip(RoundedCornerShape(10.dp))
-                                    .background(if(name==reportPeriod)p.accent else p.surface)
-                                    .clickable{reportPeriod=name}
-                                    .padding(vertical=10.dp))
-                        }
-                    }
-                    Row(verticalAlignment=Alignment.CenterVertically) {
-                        IconButton(onClick={
-                            reportAnchor=when(reportPeriod){"Tuần"->reportAnchor.minusWeeks(1);"Năm"->reportAnchor.minusYears(1);else->reportAnchor.minusMonths(1)}
-                        }){Icon(Icons.Default.ChevronLeft,"Kỳ trước")}
-                        Text(label,fontWeight=FontWeight.SemiBold,color=p.ink,
-                            modifier=Modifier.weight(1f),textAlign=TextAlign.Center)
-                        IconButton(onClick={
-                            reportAnchor=when(reportPeriod){"Tuần"->reportAnchor.plusWeeks(1);"Năm"->reportAnchor.plusYears(1);else->reportAnchor.plusMonths(1)}
-                        }){Icon(Icons.Default.ChevronRight,"Kỳ tiếp")}
-                    }
-                    if(reportBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                    if(reportError.isNotBlank()) Text(reportError,color=MaterialTheme.colorScheme.error)
-                }
-                item { ServiceVisitPanel(p,reportVisits,reportVisitError,reportBusy) }
-                if (reportPeriod == "Tháng") item {
                     VIPPanel(p) {
-                        SectionTitle(p, "Lịch hẹn còn lại trong tháng")
-                        if (!verified) {
-                            Text("Chưa xác minh được số lịch còn lại.", color = p.secondary)
-                            TextButton(onClick = { reportRefresh++ }, enabled = !reportBusy) { Text("Tải lại báo cáo") }
-                        } else {
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                ReportTile(p, "Còn lại", remaining, Modifier.weight(1f)) { reportSelected = "Lịch hẹn còn lại trong tháng" }
-                                ReportTile(p, "Cần kiểm tra", attention, Modifier.weight(1f)) { reportSelected = "Cần kiểm tra" }
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("Ngày", "Tuần", "Tháng", "Năm", "Tùy chọn").forEach { period ->
+                                FilterChip(selected = reportPeriod == period, enabled = !reconcileBusy,
+                                    onClick = { if (period == "Tùy chọn") reportCustom = range; reportPeriod = period },
+                                    label = { Text(period) })
                             }
-                            Text("Hôm nay: ${remaining.count { it.optString("date") == now.toLocalDate().toString() }} · Những ngày tiếp theo: ${remaining.count { it.optString("date") > now.toLocalDate().toString() }}",
-                                fontSize = 12.sp, color = p.secondary)
-                            if (remaining.isEmpty()) Text("Không còn lịch hẹn trong kỳ.", color = p.secondary)
-                            remaining.take(3).forEach { booking ->
-                                HorizontalDivider(color = p.border)
-                                Text(booking.optString("date") + " · " + booking.optString("time") + "–" + booking.optString("endTime"),
-                                    color = p.accent, fontWeight = FontWeight.SemiBold)
-                                UpcomingRow(p, booking)
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(enabled = reportPeriod != "Tùy chọn" && !reconcileBusy, onClick = { move(-1) }) { Icon(Icons.Default.ChevronLeft, "Kỳ trước") }
+                            TextButton(enabled = reportPeriod != "Tùy chọn" && !reconcileBusy,
+                                onClick = { chooseDate(reportAnchor) { reportAnchor = it } }, modifier = Modifier.weight(1f)) {
+                                Text(if (range.first == range.second) range.first.toString() else "${range.first} – ${range.second}", textAlign = TextAlign.Center)
                             }
-                            TextButton(onClick = { reportSelected = "Lịch hẹn còn lại trong tháng" }) {
-                                Text("Xem tất cả ${remaining.size} lịch")
+                            IconButton(enabled = reportPeriod != "Tùy chọn" && !reconcileBusy, onClick = { move(1) }) { Icon(Icons.Default.ChevronRight, "Kỳ tiếp") }
+                        }
+                        if (reportPeriod == "Tùy chọn") {
+                            OutlinedButton(onClick = { chooseDate(customStart) { customStart = it } }) { Text("Từ ngày: $customStart") }
+                            OutlinedButton(onClick = { chooseDate(customEnd) { customEnd = it } }) { Text("Đến ngày: $customEnd") }
+                            Button(enabled = Manager128Policy.validCustom(customStart, customEnd) && !reconcileBusy,
+                                onClick = { reportCustom = customStart to customEnd }) { Text("Áp dụng") }
+                            if (!Manager128Policy.validCustom(customStart, customEnd)) Text("Khoảng ngày không hợp lệ, tối đa một năm.", color = MaterialTheme.colorScheme.error)
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(enabled = !reconcileBusy, onClick = { reportAnchor = LocalDate.now(zone); if (reportPeriod == "Tùy chọn") reportPeriod = "Ngày" }) { Text("Hôm nay") }
+                            Spacer(Modifier.weight(1f))
+                            TextButton(enabled = !reportBusy && !reconcileBusy, onClick = { reportRefresh++ }) { Text("Cập nhật") }
+                        }
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("Tổng quan", "Lịch hẹn", "Thành viên", "Phân tích").forEach { title ->
+                                FilterChip(selected = reportTab == title, onClick = { reportTab = title }, label = { Text(title) })
                             }
                         }
                     }
+                    if (reportBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    if (reportError.isNotBlank()) Text(reportError, color = MaterialTheme.colorScheme.error)
+                    if (reportVisitError.isNotBlank()) Text(reportVisitError, color = MaterialTheme.colorScheme.error)
                 }
-                categories.chunked(2).forEach{ chunk ->
+                if (!verified || summary == null) {
+                    item { Text(if (reportBusy) "Đang tải báo cáo…" else "Chưa xác minh được số liệu. Hãy cập nhật.", color = p.secondary) }
+                } else {
+                    if (reportTab == "Tổng quan") {
+                        item {
+                            VIPPanel(p) {
+                                SectionTitle(p, "Kết quả kinh doanh")
+                                Text(summary.total.toString(), fontSize = 36.sp, fontWeight = FontWeight.Bold, color = p.accent)
+                                TextButton(onClick = { reportSelected = "Tổng lượt phục vụ" }) { Text("Tổng lượt khách đã phục vụ · Xem chi tiết") }
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    ReportTile(p, "Qua đặt lịch", visitMetrics["Qua đặt lịch"].orEmpty(), Modifier.weight(1f)) { reportSelected = "Qua đặt lịch" }
+                                    ReportTile(p, "Đến trực tiếp", visitMetrics["Đến trực tiếp"].orEmpty(), Modifier.weight(1f)) { reportSelected = "Đến trực tiếp" }
+                                }
+                                LabelLine(p, "Số người theo lịch hoàn thành", summary.knownPeople?.toString() ?: "—")
+                                LabelLine(p, "Lượt chưa rõ số người", summary.unknownPeopleVisits?.toString() ?: "—")
+                                Text("Điểm tích lũy không đồng nghĩa số người.", color = p.secondary, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                    if (reportTab in listOf("Tổng quan", "Lịch hẹn")) {
+                        if (reportPeriod == "Tháng") item {
+                            VIPPanel(p) {
+                                SectionTitle(p, "Lịch hẹn còn lại trong tháng")
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    ReportTile(p, "Còn lại", remaining, Modifier.weight(1f)) { reportSelected = "Lịch hẹn còn lại trong tháng" }
+                                    ReportTile(p, "Cần kiểm tra", attention, Modifier.weight(1f)) { reportSelected = "Cần kiểm tra" }
+                                }
+                                Text("Hôm nay: ${remaining.count { it.optString("date") == now.toLocalDate().toString() }} · Những ngày tiếp theo: ${remaining.count { it.optString("date") > now.toLocalDate().toString() }}",
+                                    fontSize = 12.sp, color = p.secondary)
+                                if (remaining.isEmpty()) Text("Không còn lịch hẹn trong kỳ.", color = p.secondary)
+                                remaining.take(3).forEach { booking ->
+                                    HorizontalDivider(color = p.border)
+                                    Text(booking.optString("date") + " · " + booking.optString("time") + "–" + booking.optString("endTime"), color = p.accent, fontWeight = FontWeight.SemiBold)
+                                    UpcomingRow(p, booking)
+                                }
+                                TextButton(onClick = { reportSelected = "Lịch hẹn còn lại trong tháng" }) { Text("Xem tất cả ${remaining.size} lịch") }
+                            }
+                        }
+                        item {
+                            VIPPanel(p) {
+                                SectionTitle(p, "Tình hình đặt lịch")
+                                val total = metrics["Tổng lịch"].orEmpty().size
+                                LabelLine(p, "Tổng đặt lịch", total.toString())
+                                LabelLine(p, "Tỷ lệ hoàn thành", if (total == 0) "—" else "${completed.size * 100 / total}%")
+                                LabelLine(p, "Tỷ lệ hủy lịch", if (total == 0) "—" else "${metrics["Đã hủy"].orEmpty().size * 100 / total}%")
+                                TextButton(onClick = { reportSelected = "Cần kiểm tra" }) { Text("Cần xử lý: ${attention.size} lịch") }
+                            }
+                        }
+                        categories.chunked(2).forEach { chunk ->
+                            item {
+                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    chunk.forEach { key -> ReportTile(p, key, metrics[key].orEmpty(), Modifier.weight(1f)) { reportSelected = key } }
+                                }
+                            }
+                        }
+                    }
+                    if (reportTab in listOf("Tổng quan", "Thành viên")) {
+                        item {
+                            VIPPanel(p) {
+                                SectionTitle(p, "Thành viên & tích điểm")
+                                if (summary.newCards == null) Text("Thẻ tạo mới: chưa có dữ liệu.")
+                                else TextButton(onClick = { reportSelected = "Thẻ tạo mới" }) { Text("Thẻ tạo mới: ${summary.newCards.size} · Xem chi tiết") }
+                                TextButton(onClick = { reportSelected = "Điểm trên lượt phục vụ" }) { Text("Điểm trên lượt phục vụ: ${summary.points}") }
+                                TextButton(onClick = { reportSelected = "Lượt có tích điểm" }) { Text("Lượt có tích điểm: ${pointsVisits.size}") }
+                                TextButton(onClick = { reportSelected = "Khách có tích điểm" }) {
+                                    Text("Khách có tích điểm: ${identifiedPoints.mapNotNull { normalizePhone(it.optString("phone")) }.toSet().size}")
+                                }
+                                TextButton(onClick = { reportSelected = "Khách quay lại" }) { Text("Khách quay lại: ${summary.repeatCustomers}") }
+                                TextButton(onClick = { reportSelected = "Lượt khách quay lại" }) { Text("Lượt khách quay lại: ${returning.size}") }
+                                Text("Chỉ tính điểm trên lượt phục vụ đã đối chiếu.", fontSize = 12.sp, color = p.secondary)
+                            }
+                        }
+                    }
+                    if (reportTab in listOf("Tổng quan", "Phân tích")) {
+                        item {
+                            VIPPanel(p) {
+                                SectionTitle(p, "Nguồn khách")
+                                listOf("Qua đặt lịch" to summary.viaBooking, "Đến trực tiếp" to summary.direct).forEach { (name, count) ->
+                                    LabelLine(p, name, count.toString())
+                                    LinearProgressIndicator(progress = { count.toFloat() / summary.total.coerceAtLeast(1) }, color = p.accent, modifier = Modifier.fillMaxWidth())
+                                }
+                            }
+                        }
+                        item {
+                            VIPPanel(p) {
+                                SectionTitle(p, "Lượt phục vụ theo kỳ")
+                                val buckets = visits.groupBy { v -> when (reportPeriod) {
+                                    "Ngày" -> v.optString("time").take(2) + ":00"
+                                    "Tháng" -> "Tuần " + ((v.optString("date").takeLast(2).toIntOrNull() ?: 1) + 6) / 7
+                                    "Năm" -> "T" + v.optString("date").drop(5).take(2)
+                                    else -> v.optString("date")
+                                } }.toSortedMap()
+                                if (buckets.isEmpty()) Text("Chưa có lượt phục vụ trong kỳ.")
+                                buckets.forEach { (label, rows) ->
+                                    LabelLine(p, label, rows.size.toString())
+                                    LinearProgressIndicator(progress = { rows.size.toFloat() / (buckets.values.maxOfOrNull { it.size } ?: 1).coerceAtLeast(1) }, modifier = Modifier.fillMaxWidth(), color = p.accent)
+                                }
+                            }
+                        }
+                        item { SectionTitle(p, "Tổng kết theo ngày") }
+                        val bookedDays = reportRows.groupBy { it.optString("date") }
+                        val visitDays = visits.groupBy { it.optString("date") }
+                        val days = (bookedDays.keys + visitDays.keys).sortedDescending()
+                        items(days.size) { index ->
+                            val day = days[index]
+                            val booked = bookedDays[day].orEmpty()
+                            val served = visitDays[day].orEmpty()
+                            val via = served.count { it.optString("source") == "booking" }
+                            VIPPanel(p) {
+                                Text(day, fontWeight = FontWeight.SemiBold)
+                                Text("Đặt ${booked.size} · Phục vụ ${served.size} · Qua lịch $via · Trực tiếp ${served.size - via}")
+                                Text("Không đến: ${booked.count { it.noShow() && !it.cancelled() }}", color = p.secondary)
+                            }
+                        }
+                        item {
+                            VIPPanel(p) {
+                                SectionTitle(p, "Dịch vụ theo lịch hẹn")
+                                if (summary.services == null) Text("Chưa có dữ liệu dịch vụ.") else summary.services.forEach { service ->
+                                    LabelLine(p, service.optString("name"), "${service.optInt("completed")}/${service.optInt("bookings")} hoàn thành")
+                                }
+                                SectionTitle(p, "Giờ đặt lịch nhiều")
+                                if (summary.hourly == null) Text("Chưa có dữ liệu theo giờ.") else summary.hourly.filter { it.optInt("starts") > 0 || it.optInt("personMinutes") > 0 }.forEach { hour ->
+                                    LabelLine(p, "%02d:00".format(hour.optInt("hour")), "${hour.optInt("starts")} lịch · ${hour.optInt("personMinutes")} phút-người")
+                                }
+                                SectionTitle(p, "Dịch vụ phổ biến đã hoàn thành")
+                                ServiceBreakdown(p, completed)
+                            }
+                        }
+                    }
+                    if (summary.reconciliationCandidates.isNotEmpty() && reportTab == "Tổng quan") {
+                        item {
+                            VIPPanel(p) {
+                                SectionTitle(p, "Cần đối chiếu lượt phục vụ")
+                                Text("Chỉ ghép nếu chắc chắn cùng một lần làm dịch vụ.")
+                                if (reconcileBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                                if (reconcileError.isNotBlank()) Text(reconcileError, color = MaterialTheme.colorScheme.error)
+                                summary.reconciliationCandidates.forEach { candidate ->
+                                    Text(candidate.optString("name") + " · " + candidate.optString("date") + " · " + candidate.optInt("points") + " điểm")
+                                    reportJsonRows(candidate.optJSONArray("bookings")).orEmpty().forEach { booking ->
+                                        val eventId = candidate.optString("eventId")
+                                        val bookingId = booking.optString("id")
+                                        if (eventId.isNotBlank() && bookingId.isNotBlank()) OutlinedButton(enabled = !reconcileBusy, onClick = {
+                                            reconcileLabel = candidate.optString("name") + " · " + booking.optString("time")
+                                            reconcile = eventId to bookingId
+                                        }) { Text("Ghép với lịch " + booking.optString("time") + " · " + booking.optString("service")) }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     item {
-                        Row(horizontalArrangement=Arrangement.spacedBy(12.dp)) {
-                            chunk.forEach{ key ->
-                                val rows=metrics[key].orEmpty()
-                                ReportTile(p,key,rows,Modifier.weight(1f)){reportSelected=key}
-                            }
-                        }
+                        if (summary.recoveredCount > 0) Text("${summary.recoveredCount} lượt cũ đã đối chiếu.")
+                        OutlinedButton(enabled = !reconcileBusy, onClick = { exportReport128(summary, reportRows) }, modifier = Modifier.fillMaxWidth()) { Text("Xuất báo cáo CSV") }
+                        TextButton(onClick = { screen = "owner-tools:loyalty" }) { Text("Kiểm tra dữ liệu tích điểm") }
+                        Text("Số liệu từ API HouseNail; không suy đoán doanh thu.", fontSize = 12.sp, color = p.secondary)
                     }
-                }
-                item {
-                    SectionTitle(p,"Xu hướng lịch hoàn thành")
-                    VIPPanel(p) {
-                        if(counts.isEmpty()) Text("Chưa có lượt hoàn thành",color=p.secondary)
-                        else counts.entries.toList().takeLast(12).forEach { (day,rows) ->
-                            Row(verticalAlignment=Alignment.CenterVertically) {
-                                Text(day.takeLast(5),fontSize=11.sp,color=p.secondary,modifier=Modifier.width(53.dp))
-                                LinearProgressIndicator(progress={rows.size.toFloat()/maxDaily},
-                                    modifier=Modifier.weight(1f),color=p.accent)
-                                Text(rows.size.toString(),fontSize=11.sp,modifier=Modifier.width(24.dp),
-                                    textAlign=TextAlign.End,color=p.ink)
-                            }
-                        }
-                    }
-                }
-                item {
-                    SectionTitle(p,"Dịch vụ phổ biến")
-                    VIPPanel(p) { ServiceBreakdown(p,completed) }
-                    Text("Số liệu chỉ phản ánh lịch hẹn API website trả về; không suy đoán doanh thu.",
-                        color=p.secondary,fontSize=12.sp)
                 }
             }
         }
