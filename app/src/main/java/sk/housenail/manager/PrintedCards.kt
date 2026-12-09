@@ -45,6 +45,7 @@ internal fun PrintedCards(
     initialCode: String?,
     identify: (String) -> String?,
     normalize: (String) -> String?,
+    onSmartLink: (String?) -> Unit,
     onAssigned: (String) -> Unit,
     onLogin: () -> Unit
 ) {
@@ -61,6 +62,7 @@ internal fun PrintedCards(
     var next by remember { mutableStateOf<String?>(null) }
     var removing by remember { mutableStateOf<PrintLot?>(null) }
     var lastPdf by remember { mutableStateOf<File?>(null) }
+    var pendingAssignment by remember(initialCode) { mutableStateOf<JSONObject?>(null) }
 
     suspend fun history(cursor: String? = null) {
         val response = withContext(Dispatchers.IO) { api.call("adminPrintedList", JSONArray().put(cursor ?: JSONObject.NULL)) }
@@ -147,7 +149,13 @@ internal fun PrintedCards(
             next?.let { cursor -> item { TextButton(enabled = !busy, onClick = { run { history(cursor) } }) { Text("Xem thêm") } } }
             if (lastPdf != null) item { Text("In hai mặt · 100% · Lật cạnh dài") }
         }
-        item { Text("Gắn thẻ QR cho khách") }
+        item {
+            Text("Gắn thẻ QR cho khách")
+            Button(enabled = !busy, onClick = {
+                onSmartLink(identify(code)?.takeIf(printedCode::matches))
+            }, modifier = Modifier.fillMaxWidth()) { Text("Ghép thẻ bằng QR từ app khách") }
+            Text("Khách chưa có app? Gắn bằng số điện thoại bên dưới.")
+        }
         item {
             OutlinedTextField(code, { code = it }, label = { Text("Mã QR hoặc đường dẫn") },
                 enabled = !busy && initialCode == null, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -165,13 +173,24 @@ internal fun PrintedCards(
                 val id = identify(code)?.takeIf(printedCode::matches)
                 val number = normalize(phone)
                 if (id == null || number == null) status = "Nhập QR thẻ in và số điện thoại hợp lệ."
-                else run {
-                    val args = JSONObject().put("code", id).put("phone", number).put("name", name.trim())
-                    val result = withContext(Dispatchers.IO) { api.call("adminPrintedBind", JSONArray().put(args)) }
-                    onAssigned(result.getString("cardId"))
-                }
+                else pendingAssignment = JSONObject().put("code", id).put("phone", number).put("name", name.trim())
             }) { Text("Gắn thẻ QR") }
         }
+    }
+    pendingAssignment?.let { args ->
+        AlertDialog(onDismissRequest = { pendingAssignment = null },
+            title = { Text("Xác nhận gắn thẻ cho khách") },
+            text = { Text("Kiểm tra đúng số điện thoại ${args.optString("phone")} và thông tin khách trước khi gắn. Điểm hiện có được xử lý theo quy định máy chủ.") },
+            dismissButton = { TextButton(onClick = { pendingAssignment = null }) { Text("Hủy") } },
+            confirmButton = { TextButton(enabled = !busy, onClick = {
+                pendingAssignment = null
+                run {
+                    val result = withContext(Dispatchers.IO) { api.call("adminPrintedBind", JSONArray().put(args)) }
+                    val cardId = result.getString("cardId")
+                    require(cardId.isNotBlank()) { "Chưa xác nhận được liên kết. Kiểm tra thẻ trước khi thử lại." }
+                    onAssigned(cardId)
+                }
+            }) { Text("Xác nhận gắn") } })
     }
     removing?.let { lot ->
         AlertDialog(onDismissRequest = { removing = null }, title = { Text("Xóa lô khỏi lịch sử in?") },
