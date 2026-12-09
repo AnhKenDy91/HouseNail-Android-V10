@@ -1,6 +1,10 @@
 name: QA full audit HouseNail Android
 on:
   workflow_dispatch:
+  push:
+    branches: [integration/android-r38]
+    paths:
+      - '.github/workflows/qa-full-audit-android.yml'
 permissions:
   contents: read
 jobs:
@@ -51,6 +55,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: HouseNail-Android-QA-21.10.89-debug
+          name: HouseNail-Manager-21.10.128-QA-debug
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
