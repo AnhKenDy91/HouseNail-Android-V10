@@ -21,6 +21,23 @@ internal object Manager128Policy {
             !finish.isBefore(now)
     }
 
+    fun validCustom(start: LocalDate, end: LocalDate): Boolean =
+        !end.isBefore(start) && java.time.temporal.ChronoUnit.DAYS.between(start, end) <= 365
+
+    fun range(period: String, anchor: LocalDate, custom: Pair<LocalDate, LocalDate>? = null): Pair<LocalDate, LocalDate> =
+        when (period) {
+            "Ngày" -> anchor to anchor
+            "Tuần" -> anchor.minusDays((anchor.dayOfWeek.value - 1).toLong()).let { it to it.plusDays(6) }
+            "Năm" -> anchor.withDayOfYear(1).let { it to it.plusYears(1).minusDays(1) }
+            "Tùy chọn" -> requireNotNull(custom).also { require(validCustom(it.first, it.second)) }
+            else -> anchor.withDayOfMonth(1).let { it to it.plusMonths(1).minusDays(1) }
+        }
+
+    fun csvCell(value: String): String {
+        val safe = if (value.trimStart().firstOrNull() in listOf('=', '+', '@', '-')) "'" + value else value
+        return "\"" + safe.replace("\"", "\"\"") + "\""
+    }
+
     fun validExpiry(seconds: Int): Boolean = seconds in 1..120
     fun validCursor(before: Long?, next: Long?, seq: List<Long>): Boolean =
         seq.all { it > 0 } && seq.zipWithNext().all { (first, second) -> first > second } &&
