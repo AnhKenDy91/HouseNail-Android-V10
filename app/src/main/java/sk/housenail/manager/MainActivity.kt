@@ -602,7 +602,8 @@ class MainActivity : ComponentActivity() {
             val purpose = qrPurpose
             qrPurpose = "member"
             scan.contents?.let { raw ->
-                if (!authenticated || !deviceUnlocked) return
+                // The camera is a separate Activity; accept the scan into memory and show it only after unlocking.
+                if (!authenticated) return
                 when (purpose) {
                     "paper" -> {
                         if (screen != "smart-printed-link") return
@@ -720,7 +721,8 @@ class MainActivity : ComponentActivity() {
                                     }, ::openLogin
                                 )
                                 !staffAccount && screen == "staff-activity" -> StaffActivity128(api, ::openLogin)
-                                !staffAccount && screen == "printed-cards" -> PrintedCards(api, printedCodeToBind, ::memberIdentifier, ::normalizePhone, { id ->
+                                screen == "printed-cards" && (!staffAccount || printedCodeToBind?.let(Manager128Policy::paperCode) != null) ->
+                                    PrintedCards(api, printedCodeToBind, ::memberIdentifier, ::normalizePhone, { paper -> openSmartLink(paper) }, { id ->
                                     screen = "main"; printedCodeToBind = null; selectedMember = id; memberRefresh++; loadMembers()
                                 }, ::openLogin)
                                 !staffAccount && screen == "staff-management" -> StaffManagementScreen(api, ::openLogin)
@@ -826,7 +828,7 @@ class MainActivity : ComponentActivity() {
                             reportSelected != null -> reportSelected = null
                             insightSelected != null -> insightSelected = null
                             else -> {
-                                smartProof = null; smartPaper = null
+                                smartProof = null; smartPaper = null; printedCodeToBind = null
                                 screen = "main"
                             }
                         }
@@ -874,8 +876,8 @@ class MainActivity : ComponentActivity() {
                             if (tab != i) {
                                 selectedBooking.let { if (it == null) tabBookingDetails.remove(tab) else tabBookingDetails[tab] = it }
                                 selectedMember.let { if (it == null) tabMemberDetails.remove(tab) else tabMemberDetails[tab] = it }
-                                tabScreens[tab] = if (screen == "smart-printed-link") "main" else screen
-                                smartPaper = null; smartProof = null
+                                tabScreens[tab] = if (screen == "smart-printed-link" || (screen == "printed-cards" && printedCodeToBind != null)) "main" else screen
+                                smartPaper = null; smartProof = null; printedCodeToBind = null
                                 tab = i
                                 screen = tabScreens[i] ?: "main"
                                 selectedBooking = tabBookingDetails[i]
@@ -2283,9 +2285,9 @@ class MainActivity : ComponentActivity() {
                 color=if(feedback.startsWith("Đã")) p.accent else MaterialTheme.colorScheme.error) }
             if (unassignedPrinted) item {
                 Button(onClick = { openSmartLink(phone) }, enabled = !busy) { Text("Ghép thẻ giấy bằng QR từ app khách") }
-                if (!staffAccount) {
-                    OutlinedButton(onClick = { printedCodeToBind = phone; selectedMember = null; screen = "printed-cards" }, enabled = !busy) { Text("Gắn mã vừa quét bằng số điện thoại") }
-                }
+                OutlinedButton(onClick = {
+                    printedCodeToBind = phone; selectedMember = null; screen = "printed-cards"
+                }, enabled = !busy) { Text("Gắn mã vừa quét bằng số điện thoại") }
             }
             card?.let { c ->
                 item { VIPMemberCard(p, c) }
