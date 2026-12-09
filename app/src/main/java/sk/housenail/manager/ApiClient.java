@@ -109,7 +109,7 @@ final class ApiClient {
     }
 
     JSONObject staffAuthAction(String action, JSONObject fields) throws Exception {
-        if (!java.util.Arrays.asList("staffList", "staffAudit", "staffCreate", "staffSetDisabled", "staffResetPassword").contains(action))
+        if (!java.util.Arrays.asList("staffList", "staffAudit", "staffActivity", "staffCreate", "staffSetDisabled", "staffResetPassword").contains(action))
             throw new IllegalArgumentException("Unsupported staff action");
         HttpURLConnection conn = open(AUTH);
         try {
