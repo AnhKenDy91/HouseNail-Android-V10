@@ -127,6 +127,18 @@ class MainActivity : ComponentActivity() {
     }
     private var screen by mutableStateOf("main")
     private var printedCodeToBind by mutableStateOf<String?>(null)
+    private var smartPaper by mutableStateOf<String?>(null)
+    private var smartProof by mutableStateOf<String?>(null)
+    private var qrPurpose = "member"
+
+    private fun openSmartLink(paper: String? = null) {
+        if (!authenticated || !deviceUnlocked) return
+        smartPaper = paper?.let(Manager128Policy::paperCode)
+        smartProof = null
+        selectedMember = null
+        selectedBooking = null
+        screen = "smart-printed-link"
+    }
     private var reportPeriod by mutableStateOf("Tháng")
     private var reportAnchor by mutableStateOf(LocalDate.now(zone))
     private var reportRows by mutableStateOf<List<JSONObject>>(emptyList())
@@ -494,6 +506,11 @@ class MainActivity : ComponentActivity() {
         editorEmail = ""
         editorNote = ""
         printedCodeToBind = null
+        smartPaper = null
+        smartProof = null
+        qrPurpose = "member"
+        reportSelected = null
+        insightSelected = null
         dayLoading = false
         dayRequestActive = false
         bookingLoadGeneration++
@@ -582,12 +599,32 @@ class MainActivity : ComponentActivity() {
         }
         val scan = IntentIntegrator.parseActivityResult(requestCode, resultCode, data)
         if (scan != null) {
-            scan.contents?.let {
-                val phone = memberIdentifier(it)
-                if (phone == null) toast("Mã QR không hợp lệ.")
-                else {
-                    selectedMember = phone
-                    tab = 3
+            val purpose = qrPurpose
+            qrPurpose = "member"
+            scan.contents?.let { raw ->
+                if (!authenticated || !deviceUnlocked) return
+                when (purpose) {
+                    "paper" -> {
+                        if (screen != "smart-printed-link") return
+                        smartProof = null
+                        val paper = memberIdentifier(raw)?.let(Manager128Policy::paperCode)
+                        if (paper == null) toast("Hãy quét mã QR trên thẻ giấy HouseNail.")
+                        else smartPaper = paper
+                    }
+                    "proof" -> {
+                        if (screen != "smart-printed-link" || smartPaper == null) return
+                        val proof = Manager128Policy.linkProof(raw)
+                        if (proof == null) toast("Khách cần mở mã Liên kết thẻ giấy trong app.")
+                        else smartProof = proof
+                    }
+                    else -> {
+                        val phone = memberIdentifier(raw)
+                        if (phone == null) toast("Mã QR không hợp lệ.")
+                        else {
+                            selectedMember = phone
+                            tab = 3
+                        }
+                    }
                 }
             }
             return
@@ -599,14 +636,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun startQr() {
+    private fun startQr(purpose: String = "member") {
+        if (!authenticated || !deviceUnlocked) return
+        qrPurpose = purpose
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.CAMERA), 4102)
             return
         }
         IntentIntegrator(this).apply {
             setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
-            setPrompt("Quét mã HouseNail")
+            setPrompt(when (purpose) {
+                "paper" -> "Quét QR trên thẻ giấy HouseNail"
+                "proof" -> "Quét mã GHÉP THẺ từ app khách"
+                else -> "Quét mã HouseNail"
+            })
             setBeepEnabled(true)
             setOrientationLocked(false)
             initiateScan()
@@ -615,7 +658,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, results: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, results)
-        if (requestCode == 4102 && results.firstOrNull() == PackageManager.PERMISSION_GRANTED) startQr()
+        if (requestCode == 4102 && results.firstOrNull() == PackageManager.PERMISSION_GRANTED) startQr(qrPurpose)
+        else if (requestCode == 4102) qrPurpose = "member"
         if (requestCode == BookingAlerts.PERMISSION_CODE &&
             results.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
             toast("Đã bật thông báo lịch hẹn mới.")
@@ -663,6 +707,19 @@ class MainActivity : ComponentActivity() {
                             when {
                                 selectedBooking != null -> BookingDetail(p, selectedBooking!!)
                                 selectedMember != null -> MemberDetail(p, selectedMember!!)
+                                screen == "smart-printed-link" -> SmartPrintedLink128(
+                                    api, smartPaper, smartProof,
+                                    { smartProof = null; startQr("paper") },
+                                    { smartProof = null; startQr("proof") },
+                                    { smartProof = null },
+                                    { id ->
+                                        smartPaper = null; smartProof = null
+                                        screen = "main"; selectedMember = id; tab = 3
+                                        memberRefresh++; loadMembers()
+                                        toast("Ghép thẻ thành công. Điểm hiện có được giữ nguyên.")
+                                    }, ::openLogin
+                                )
+                                !staffAccount && screen == "staff-activity" -> StaffActivity128(api, ::openLogin)
                                 !staffAccount && screen == "printed-cards" -> PrintedCards(api, printedCodeToBind, ::memberIdentifier, ::normalizePhone, { id ->
                                     screen = "main"; printedCodeToBind = null; selectedMember = id; memberRefresh++; loadMembers()
                                 }, ::openLogin)
@@ -684,8 +741,8 @@ class MainActivity : ComponentActivity() {
                                 screen == "services" -> ServiceVisibilityScreen(p)
                                 screen == "waitlist" -> WaitlistScreen(p)
                                 screen == "history" -> BookingHistory(p)
-                                screen == "reports" -> Reports(p)
-                                screen == "insights" -> Insights(p)
+                                !staffAccount && screen == "reports" -> Reports(p)
+                                !staffAccount && screen == "insights" -> Insights(p)
                                 screen == "diagnostics" -> Diagnostics(p)
                                 screen == "sync" -> SyncCenter(p)
                                 tab == 0 -> tabState.SaveableStateProvider(0) {
@@ -731,6 +788,8 @@ class MainActivity : ComponentActivity() {
         val title = when {
             selectedBooking != null -> "Chi tiết lịch"
             selectedMember != null -> "Thẻ khách"
+            screen == "smart-printed-link" -> "Ghép thẻ giấy"
+            screen == "staff-activity" -> "Nhật ký nhân viên"
             screen == "printed-cards" -> "Thẻ QR in sẵn"
             screen == "reports" -> if(reportSelected==null)"Báo cáo tuần · tháng · năm" else reportSelected!!
             screen == "insights" -> if(insightSelected==null)"Khách hàng 360°" else insightSelected!!
@@ -766,7 +825,10 @@ class MainActivity : ComponentActivity() {
                             selectedMember != null -> selectedMember = null
                             reportSelected != null -> reportSelected = null
                             insightSelected != null -> insightSelected = null
-                            else -> screen = "main"
+                            else -> {
+                                smartProof = null; smartPaper = null
+                                screen = "main"
+                            }
                         }
                     }, contentAlignment = Alignment.Center) {
                     Icon(if (detail) Icons.Default.ArrowBack else Icons.Default.Eco,
@@ -812,7 +874,8 @@ class MainActivity : ComponentActivity() {
                             if (tab != i) {
                                 selectedBooking.let { if (it == null) tabBookingDetails.remove(tab) else tabBookingDetails[tab] = it }
                                 selectedMember.let { if (it == null) tabMemberDetails.remove(tab) else tabMemberDetails[tab] = it }
-                                tabScreens[tab] = screen
+                                tabScreens[tab] = if (screen == "smart-printed-link") "main" else screen
+                                smartPaper = null; smartProof = null
                                 tab = i
                                 screen = tabScreens[i] ?: "main"
                                 selectedBooking = tabBookingDetails[i]
@@ -845,6 +908,11 @@ class MainActivity : ComponentActivity() {
         val app = active.count { it.optString("bookingSource").lowercase() in listOf("app", "ios", "android", "customer_app") }
         val staff = active.count { it.optString("bookingSource").lowercase() in listOf("admin", "staff") }
         val unknown = active.size - phone - web - app - staff
+        var now by remember { mutableStateOf(java.time.LocalDateTime.now(zone)) }
+        LaunchedEffect(Unit) { while (true) { now = java.time.LocalDateTime.now(zone); delay(60_000L) } }
+        val overdue = selectedDay == now.toLocalDate() && waiting.any { booking ->
+            Manager128Policy.bookingEnd(booking.optString("date"), booking.optString("endTime"))?.let { it <= now } == true
+        }
 
         LazyColumn(
             contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 10.dp, bottom = 28.dp),
@@ -852,6 +920,26 @@ class MainActivity : ComponentActivity() {
         ) {
             item { VIPHero(p) }
             item { VIPPanel(p) { DaySelector(p); Spacer(Modifier.height(10.dp)); HorizontalDivider(color = p.border); Spacer(Modifier.height(10.dp)); SyncBanner(p) } }
+            item {
+                VIPPanel(p) {
+                    SectionTitle(p, "Trợ lý thông minh")
+                    when {
+                        dayReadError || lastSync == null -> Text("Chưa xác minh được lịch. Hãy đồng bộ lại.", color = p.secondary)
+                        dayLoading -> Text("Đang kiểm tra dữ liệu lịch hẹn", color = p.secondary)
+                        overdue -> TextButton(onClick = { bookingFilter = "Cần phục vụ"; tab = 1; screen = "main" }) {
+                            Text("Có lịch quá giờ chưa hoàn thành", color = MaterialTheme.colorScheme.error)
+                        }
+                        upcoming.isNotEmpty() -> {
+                            val next = upcoming.first()
+                            Text("Lịch cần phục vụ tiếp theo", color = p.secondary, fontSize = 12.sp)
+                            Text(next.optString("date") + " · " + next.optString("time") + "–" + next.optString("endTime"),
+                                color = p.accent, fontWeight = FontWeight.SemiBold)
+                            UpcomingRow(p, next)
+                        }
+                        else -> Text("Không có lịch sắp tới trong ngày đã chọn", color = p.secondary)
+                    }
+                }
+            }
 
             item {
                 SectionTitle(p, "Hôm nay tại HouseNail", "Chạm vào từng ô để mở đúng danh sách")
@@ -1713,6 +1801,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
             item {
+                OutlinedButton(onClick = { openSmartLink() }, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Default.CreditCard, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Ghép thẻ giấy thông minh")
+                }
                 SectionTitle(p, "Quy trình chăm sóc", "Ba bước, không làm thay đổi dữ liệu khi chỉ quét thẻ")
                 Spacer(Modifier.height(12.dp))
                 VIPPanel(p) {
@@ -1875,8 +1968,9 @@ class MainActivity : ComponentActivity() {
                         label = { Text("Tạo thẻ cho khách") }, modifier = Modifier.weight(1f))
                 }
             }
-            if (!staffAccount) item {
-                OutlinedButton(onClick = { printedCodeToBind = null; screen = "printed-cards" }, modifier = Modifier.fillMaxWidth()) { Text("Thẻ QR in sẵn") }
+            item {
+                OutlinedButton(onClick = { openSmartLink() }, modifier = Modifier.fillMaxWidth()) { Text("Ghép thẻ giấy thông minh") }
+                if (!staffAccount) OutlinedButton(onClick = { printedCodeToBind = null; screen = "printed-cards" }, modifier = Modifier.fillMaxWidth()) { Text("Thẻ QR in sẵn") }
             }
             if (creatingCard) item {
                 CreateMemberCard(p) { cardId ->
@@ -2187,8 +2281,11 @@ class MainActivity : ComponentActivity() {
             if(busy) item { LinearProgressIndicator(Modifier.fillMaxWidth(), color=p.accent) }
             if(feedback.isNotBlank()) item { Text(feedback,fontSize=12.sp,
                 color=if(feedback.startsWith("Đã")) p.accent else MaterialTheme.colorScheme.error) }
-            if (unassignedPrinted && !staffAccount) item {
-                Button(onClick = { printedCodeToBind = phone; selectedMember = null; screen = "printed-cards" }) { Text("Gắn mã vừa quét cho khách") }
+            if (unassignedPrinted) item {
+                Button(onClick = { openSmartLink(phone) }, enabled = !busy) { Text("Ghép thẻ giấy bằng QR từ app khách") }
+                if (!staffAccount) {
+                    OutlinedButton(onClick = { printedCodeToBind = phone; selectedMember = null; screen = "printed-cards" }, enabled = !busy) { Text("Gắn mã vừa quét bằng số điện thoại") }
+                }
             }
             card?.let { c ->
                 item { VIPMemberCard(p, c) }
@@ -2567,8 +2664,20 @@ class MainActivity : ComponentActivity() {
     private fun Reports(p: Palette) {
         LaunchedEffect(reportPeriod,reportAnchor,reportRefresh) { loadReport(reportPeriod,reportAnchor) }
         val categories=listOf("Tổng lịch","Hoàn thành","Đã hủy","Không đến","Chưa hoàn thành","Khách duy nhất")
-        val metrics = remember(reportRows) {
-            categories.associateWith { reportFilter(it,reportRows,false) }
+        var now by remember { mutableStateOf(java.time.LocalDateTime.now(zone)) }
+        LaunchedEffect(Unit) { while (true) { now = java.time.LocalDateTime.now(zone); delay(60_000L) } }
+        val verified = reportRange == (reportPeriod to reportAnchor) && !reportBusy && reportError.isBlank() && reportVisits != null
+        val pending = reportFilter("Chưa hoàn thành", reportRows, false)
+        val remaining = pending.filter {
+            Manager128Policy.isRemaining(it.optString("date"), it.optString("endTime"),
+                java.time.YearMonth.from(reportAnchor), now)
+        }.sortedBy { it.optString("date") + it.optString("time") }
+        val attention = pending.filter {
+            Manager128Policy.bookingEnd(it.optString("date"), it.optString("endTime"))?.let { end -> end < now } == true
+        }.sortedBy { it.optString("date") + it.optString("time") }
+        val metrics = remember(reportRows, remaining, attention) {
+            categories.associateWith { reportFilter(it,reportRows,false) } +
+                mapOf("Lịch hẹn còn lại trong tháng" to remaining, "Cần kiểm tra" to attention)
         }
         val completed=metrics["Hoàn thành"].orEmpty()
         val counts=remember(completed) { completed.groupBy{it.optString("date")}.toSortedMap() }
@@ -2581,7 +2690,14 @@ class MainActivity : ComponentActivity() {
         LazyColumn(contentPadding=PaddingValues(16.dp),verticalArrangement=Arrangement.spacedBy(18.dp)) {
             if(reportSelected!=null) {
                 val rows=reportSelected?.let { metrics[it] }.orEmpty()
-                items(rows,key={it.optString("id")}){BookingCard(p,it)}
+                if (reportSelected in listOf("Lịch hẹn còn lại trong tháng", "Cần kiểm tra") && !verified) {
+                    item { Text("Chưa xác minh được danh sách. Hãy quay lại và tải lại báo cáo.") }
+                } else {
+                    items(rows,key={it.optString("id")}) {
+                        Text(it.optString("date"), fontWeight = FontWeight.SemiBold, color = p.accent)
+                        BookingCard(p,it)
+                    }
+                }
             } else {
                 item {
                     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
@@ -2610,6 +2726,32 @@ class MainActivity : ComponentActivity() {
                     if(reportError.isNotBlank()) Text(reportError,color=MaterialTheme.colorScheme.error)
                 }
                 item { ServiceVisitPanel(p,reportVisits,reportVisitError,reportBusy) }
+                if (reportPeriod == "Tháng") item {
+                    VIPPanel(p) {
+                        SectionTitle(p, "Lịch hẹn còn lại trong tháng")
+                        if (!verified) {
+                            Text("Chưa xác minh được số lịch còn lại.", color = p.secondary)
+                            TextButton(onClick = { reportRefresh++ }, enabled = !reportBusy) { Text("Tải lại báo cáo") }
+                        } else {
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                ReportTile(p, "Còn lại", remaining, Modifier.weight(1f)) { reportSelected = "Lịch hẹn còn lại trong tháng" }
+                                ReportTile(p, "Cần kiểm tra", attention, Modifier.weight(1f)) { reportSelected = "Cần kiểm tra" }
+                            }
+                            Text("Hôm nay: ${remaining.count { it.optString("date") == now.toLocalDate().toString() }} · Những ngày tiếp theo: ${remaining.count { it.optString("date") > now.toLocalDate().toString() }}",
+                                fontSize = 12.sp, color = p.secondary)
+                            if (remaining.isEmpty()) Text("Không còn lịch hẹn trong kỳ.", color = p.secondary)
+                            remaining.take(3).forEach { booking ->
+                                HorizontalDivider(color = p.border)
+                                Text(booking.optString("date") + " · " + booking.optString("time") + "–" + booking.optString("endTime"),
+                                    color = p.accent, fontWeight = FontWeight.SemiBold)
+                                UpcomingRow(p, booking)
+                            }
+                            TextButton(onClick = { reportSelected = "Lịch hẹn còn lại trong tháng" }) {
+                                Text("Xem tất cả ${remaining.size} lịch")
+                            }
+                        }
+                    }
+                }
                 categories.chunked(2).forEach{ chunk ->
                     item {
                         Row(horizontalArrangement=Arrangement.spacedBy(12.dp)) {
@@ -3750,6 +3892,8 @@ class MainActivity : ComponentActivity() {
             item {
                 SettingsGroup(p,"Nhân viên & báo cáo"){
                     SettingsLink(p, "Tài khoản và quyền nhân viên", Icons.Default.Groups) { screen = "staff-management" }
+                    HorizontalDivider(color = p.border)
+                    SettingsLink(p, "Nhật ký chi tiết nhân viên", Icons.Default.History) { screen = "staff-activity" }
                     HorizontalDivider(color = p.border)
                     SettingsLink(p, "Đối chiếu tích điểm", Icons.Default.CreditCard) { screen = "owner-tools:loyalty" }
                     TextButton(onClick={reportSelected=null;screen="reports"},modifier=Modifier.fillMaxWidth()){
