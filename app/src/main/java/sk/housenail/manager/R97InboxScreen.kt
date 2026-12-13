@@ -13,7 +13,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -41,13 +41,19 @@ private fun network(context:Context):Network? {
     return n.takeIf{cm.getNetworkCapabilities(it)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)==true}
 }
 private val stamp=DateTimeFormatter.ofPattern("dd/MM/yyyy · HH:mm").withZone(R93ParityPolicy.salonZone)
+private val receivedTime=DateTimeFormatter.ofPattern("HH:mm").withZone(R93ParityPolicy.salonZone)
+private val receivedDay=DateTimeFormatter.ofPattern("dd/MM/yyyy")
 private fun title(event:String)=when(event){
     "new"->"Lịch hẹn mới";"move"->"Khách đổi lịch";"cancel"->"Lịch hẹn đã hủy"
     "member_card_created"->"Có thẻ thành viên mới";else->"Cập nhật lịch hẹn"
 }
-private fun source(value:String?)=when(value){
-    "customer_ios"->"App khách · iOS";"customer_android"->"App khách · Android";"customer_web"->"Website khách"
-    "manager_app"->"App quản lý";"manager_web"->"Website quản trị";else->"Chưa xác định nguồn"
+private fun noticeTint(event:String,p:MainActivity.Palette):Color=when(event){
+    "cancel"->Color(0xFFC83D43);"move"->Color(0xFFD98C28)
+    "member_card_created"->Color(0xFF3977B5);else->p.accent
+}
+private fun noticeIcon(event:String)=when(event){
+    "cancel"->Icons.Default.EventBusy;"move"->Icons.Default.Schedule
+    "member_card_created"->Icons.Default.CreditCard;else->Icons.Default.EventAvailable
 }
 
 @Composable
@@ -220,11 +226,41 @@ internal fun R97InboxScreen(api:ApiClient,p:MainActivity.Palette,session:String,
             finally{detailBusy=false}
         }
     }
+    val pageScope=page?.scope
+    val lookupPlan=remember(page?.items){R97InboxPolicy.detailRequests(page?.items.orEmpty())}
+    var listDetails by remember(session,pageScope,generation,lookupPlan){
+        mutableStateOf<Map<Pair<String,String>,R97SharedInboxReader.BookingSummary>>(emptyMap())
+    }
+    LaunchedEffect(session,pageScope,generation,lookupPlan,revision,online,selected?.id){
+        val credential=ticket?:return@LaunchedEffect
+        if(pageScope==null||online==null||lookupPlan.isEmpty()||selected!=null)return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED){
+            try{
+                while(true){
+                    if(!busy&&selected==null&&current(SystemClock.elapsedRealtime())){
+                        val n=network(context)
+                        val token=generation
+                        try{
+                            val result=withContext(Dispatchers.IO){R97SharedInboxReader.pageDetails(api,credential,lookupPlan)}
+                            if(token==generation&&page?.scope==pageScope&&network(context)==n&&
+                                current(SystemClock.elapsedRealtime())&&R97InboxPolicy.detailRequests(page?.items.orEmpty())==lookupPlan){
+                                listDetails=result
+                            }
+                        }catch(e:CancellationException){throw e}
+                        catch(e:ApiClient.AuthException){listDetails=emptyMap();page=null;invalidate();onLogin();return@repeatOnLifecycle}
+                        catch(e:Exception){listDetails=emptyMap()}
+                    }
+                    delay(45_000L)
+                }
+            }finally{listDetails=emptyMap()}
+        }
+    }
     val displayed=page
     val fresh=current(clock)
     val visible=displayed?.items.orEmpty().filter{
-        when(filter){"Chưa đọc"->!it.read;"Lịch hẹn"->it.event!="member_card_created";"Thẻ mới"->it.event=="member_card_created";else->true}
+        when(filter){"Chưa đọc"->!it.read;"Lịch hẹn"->it.event!="member_card_created";"Thẻ"->it.event=="member_card_created";else->true}
     }
+    val groups=R97InboxPolicy.receivedGroups(visible)
     LazyColumn(contentPadding=PaddingValues(16.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
         item{
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(p.surface).padding(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
@@ -239,30 +275,50 @@ internal fun R97InboxScreen(api:ApiClient,p:MainActivity.Palette,session:String,
             }
         }
         item{
-            listOf(listOf("Tất cả","Chưa đọc"),listOf("Lịch hẹn","Thẻ mới")).forEach{group->
+            listOf(listOf("Tất cả","Chưa đọc"),listOf("Lịch hẹn","Thẻ")).forEach{group->
                 Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
                     group.forEach{label->FilterChip(selected=filter==label,onClick={filter=label},label={Text(label)},modifier=Modifier.weight(1f))}
                 }
             }
         }
         if(displayed!=null&&visible.isEmpty())item{Text("Không có thông báo phù hợp trên trang này.",color=p.secondary)}
-        items(visible,key={it.id}){notice->
-            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(15.dp)).background(p.surface)
-                .clickable(enabled=fresh&&!busy){openNotice(notice)}.padding(14.dp),
-                verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){
-                Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(4.dp)){
-                    Text(title(notice.event),fontWeight=FontWeight.SemiBold,color=p.ink)
-                    Text(stamp.format(Instant.ofEpochSecond(notice.createdAt)),fontSize=12.sp,color=p.secondary)
-                    notice.date?.let{Text("Ngày lịch: "+formatNoticeDay(it),color=p.ink,fontSize=13.sp)}
-                    notice.source?.let{Text(source(it),color=p.secondary,fontSize=12.sp)}
+        groups.forEach{(day,notices)->
+            item(key="received:$day"){Text(day.format(receivedDay),fontSize=14.sp,fontWeight=FontWeight.SemiBold,color=p.secondary,modifier=Modifier.padding(top=6.dp))}
+            items(notices,key={it.id}){notice->
+                val tint=noticeTint(notice.event,p)
+                val details=if(fresh&&notice.date!=null&&notice.bookingId!=null)listDetails[notice.date to notice.bookingId]else null
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(15.dp)).background(if(notice.read)p.surface else p.accent.copy(alpha=.06f)).padding(12.dp)){
+                    Row(Modifier.fillMaxWidth().clickable(enabled=fresh&&!busy){openNotice(notice)},
+                        verticalAlignment=Alignment.Top,horizontalArrangement=Arrangement.spacedBy(12.dp)){
+                        Box(Modifier.size(42.dp).clip(RoundedCornerShape(12.dp)).background(tint.copy(alpha=.11f)),contentAlignment=Alignment.Center){
+                            Icon(noticeIcon(notice.event),null,tint=tint,modifier=Modifier.size(21.dp))
+                        }
+                        Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(5.dp)){
+                            Text(title(notice.event),fontWeight=if(notice.read)FontWeight.Normal else FontWeight.SemiBold,color=p.ink,fontSize=15.sp)
+                            R97InboxPolicy.creationSourceLabel(notice)?.let{Text(it,color=p.accent,fontSize=12.sp,fontWeight=FontWeight.Medium)}
+                            if(details!=null){
+                                Text(listOf(details.name,details.service).filter{it.isNotBlank()}.joinToString(" · "),color=p.ink,fontSize=12.sp)
+                                Text("Lịch hẹn: "+formatNoticeDay(details.date)+" · "+details.time,color=p.ink,fontSize=13.sp,fontWeight=FontWeight.Medium)
+                                Text("Lần đồng bộ gần nhất: "+details.category,color=if(details.category=="Đã hủy")Color(0xFFC83D43)else p.accent,fontSize=11.sp)
+                            }else notice.date?.let{Text("Ngày hẹn: "+formatNoticeDay(it),color=p.ink,fontSize=13.sp,fontWeight=FontWeight.Medium)}
+                            Text("Nhận lúc "+receivedTime.format(Instant.ofEpochSecond(notice.createdAt)),fontSize=11.sp,color=p.secondary)
+                        }
+                        if(!notice.read)Box(Modifier.padding(top=6.dp).size(8.dp).clip(CircleShape).background(p.accent))
+                        Icon(Icons.Default.ChevronRight,null,tint=p.secondary,modifier=Modifier.size(16.dp))
+                    }
+                    if(!notice.read)Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End){
+                        TextButton(onClick={mark(false,notice.id)},enabled=fresh&&!busy){Text("Đã đọc",fontSize=12.sp,color=p.accent)}
+                    }
                 }
-                if(!notice.read)Box(Modifier.size(8.dp).clip(CircleShape).background(p.accent))
             }
         }
         item{
-            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
-                TextButton(onClick={clearDetail();coroutine.launch{refresh(replaceCursors=cursors.dropLast(1))}},enabled=fresh&&!busy&&cursors.isNotEmpty()){Text("Trang trước")}
-                TextButton(onClick=::loadOlder,enabled=fresh&&!busy&&displayed?.hasMore==true){Text("Trang sau")}
+            Column{
+                if(cursors.isNotEmpty())TextButton(onClick={clearDetail();coroutine.launch{refresh(JSONObject(),emptyList())}},enabled=fresh&&!busy,modifier=Modifier.fillMaxWidth()){Text("Về trang mới nhất")}
+                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
+                    TextButton(onClick={clearDetail();coroutine.launch{refresh(replaceCursors=cursors.dropLast(1))}},enabled=fresh&&!busy&&cursors.isNotEmpty()){Text("Trang trước")}
+                    TextButton(onClick=::loadOlder,enabled=fresh&&!busy&&displayed?.hasMore==true){Text("Xem cũ hơn")}
+                }
             }
         }
     }

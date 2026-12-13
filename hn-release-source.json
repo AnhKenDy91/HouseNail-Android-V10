@@ -22,9 +22,16 @@
     ".github/workflows/qa-full-audit-android.yml",
     "app/src/test/java/sk/housenail/manager/R107MaintenanceTest.kt",
     "app/src/main/java/sk/housenail/manager/R93LocalStore.java",
-    "app/src/main/java/sk/housenail/manager/HNVerifiedCache.java"
+    "app/src/main/java/sk/housenail/manager/HNVerifiedCache.java",
+    "app/src/main/java/sk/housenail/manager/R97InboxPolicy.kt",
+    "app/src/main/java/sk/housenail/manager/R97SharedInboxReader.kt",
+    "app/src/main/java/sk/housenail/manager/R97InboxScreen.kt",
+    "app/src/main/java/sk/housenail/manager/R96StaffReportPolicy.kt",
+    "app/src/main/java/sk/housenail/manager/R93WorkScreens.kt",
+    "app/src/test/java/sk/housenail/manager/R97InboxPolicyTest.kt",
+    "app/src/test/java/sk/housenail/manager/R96StaffReportPolicyTest.kt"
   ],
-  "releaseStatus": "QA only; R107 dashboard/theme/staff report parity increment; manual native compile and cross-platform device QA required",
+  "releaseStatus": "QA only; R107 dashboard/theme/inbox/staff report parity increment; manual native compile and cross-platform device QA required",
   "parityReference": {
     "repository": "AnhKenDy1991/HouseNailManager-V3",
     "commit": "60350246e94e1cbf6723ffad9668432350e96bde",

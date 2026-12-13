@@ -42,6 +42,32 @@ internal object R97SharedInboxReader {
         if(payload.has("readId")||payload.has("readThrough"))signal()
         return Page(scope,cursor,unread,items,hasMore,next)
     }
+    data class BookingSummary(val name:String,val service:String,val date:String,val time:String,val category:String)
+    // Keep minimal list labels only in memory. All access remains bound to the
+    // initiating credential; preview and mutations still perform fresh reads.
+    fun pageDetails(api:ApiClient,ticket:HNNativeSession.Ticket,requests:Map<String,Set<String>>):Map<Pair<String,String>,BookingSummary>{
+        require(requests.size<=7&&requests.values.sumOf{it.size}<=50)
+        check(HNNativeSession.isCurrent(ticket))
+        val identity=api.verifiedSessionScope()
+        check(HNNativeSession.isCurrent(ticket))
+        val result=linkedMapOf<Pair<String,String>,BookingSummary>()
+        for((day,ids) in requests){
+            require(LocalDate.parse(day).toString()==day&&ids.all{it.isNotBlank()&&it.length<=120})
+            check(HNNativeSession.isCurrent(ticket))
+            val rows=R93ReportReader.rows(api.callForSession(ticket,"adminList",JSONArray().put(day).put(day)).getJSONArray("_value"))
+            val seen=hashSetOf<String>()
+            for(row in rows){
+                val id=row.opt("id") as? String?:error("Invalid booking ID")
+                require(id.isNotBlank()&&row.opt("date")==day&&row.opt("localSnapshotOnly")!=true&&seen.add(id))
+                if(id !in ids)continue
+                result[day to id]=BookingSummary(row.optString("name"),row.optString("service"),day,
+                    row.optString("time"),R93ReportReader.category(row))
+            }
+        }
+        check(HNNativeSession.isCurrent(ticket)&&api.verifiedSessionScope()==identity&&HNNativeSession.isCurrent(ticket))
+        return result
+    }
+
     fun booking(api:ApiClient,ticket:HNNativeSession.Ticket,item:R97InboxPolicy.Route):JSONObject?{
         require(R97InboxPolicy.validRoute(item)&&item.event!="member_card_created")
         check(HNNativeSession.isCurrent(ticket))

@@ -5,12 +5,14 @@ import android.app.DatePickerDialog
 import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -18,6 +20,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -261,7 +266,7 @@ internal fun R93StaffWorkReport(api:ApiClient,p:MainActivity.Palette,lifecycle:L
     var error by remember(session,range){mutableStateOf<String?>(null)}
     var busy by remember(session,range){mutableStateOf(false)}
     var refresh by remember(session){mutableIntStateOf(0)}
-    var filter by remember(session,range){mutableStateOf("Còn lại")}
+    var filter by remember(session,openRevision){mutableStateOf("Còn lại")}
     var bucket by remember(session,range,period){mutableStateOf<R96StaffReportPolicy.Bucket?>(null)}
     val filters=R96StaffReportPolicy.filters
     val buckets=remember(period,range){R96StaffReportPolicy.buckets(period,range)}
@@ -345,39 +350,73 @@ internal fun R93StaffWorkReport(api:ApiClient,p:MainActivity.Palette,lifecycle:L
     val visible=list?.filter{matches(it,filter)&&(bucket?.matches(it.optString("date"),R93ReportReader.category(it))?:true)}.orEmpty()
     LazyColumn(contentPadding=PaddingValues(14.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
         item {
-            Text("Báo cáo công việc",fontSize=23.sp,fontWeight=FontWeight.SemiBold,color=p.ink)
-            Text("Tiến độ chung của lịch được cấp quyền · không phải năng suất cá nhân",fontSize=12.sp,color=p.secondary)
-            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){listOf("Ngày","Tuần","Tháng").forEach{value->FilterChip(selected=period==value,onClick={period=value},label={Text(value)},modifier=Modifier.weight(1f))}}
-            Row(verticalAlignment=Alignment.CenterVertically){
-                IconButton(onClick={anchor=R93ParityPolicy.shift(period,anchor,-1)}){Icon(Icons.Default.ChevronLeft,"Kỳ trước")}
-                Text(if(range.from==range.to)range.from.format(fullDate) else range.from.format(shortDate)+" – "+range.to.format(fullDate),modifier=Modifier.weight(1f),color=p.ink,fontWeight=FontWeight.SemiBold)
-                IconButton(onClick={anchor=R93ParityPolicy.shift(period,anchor,1)}){Icon(Icons.Default.ChevronRight,"Kỳ sau")}
-                TextButton(onClick={anchor=LocalDate.now(R93ParityPolicy.salonZone)}){Text("Hiện tại")}
+            Text("Tiến độ công việc · các lịch được cấp quyền",fontSize=12.sp,color=p.secondary)
+            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){listOf("Ngày","Tuần","Tháng").forEach{value->FilterChip(selected=period==value,onClick={period=value;bucket=null},label={Text(value)},modifier=Modifier.weight(1f))}}
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(15.dp)).background(p.surface).padding(10.dp),
+                verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                IconButton(onClick={anchor=R96StaffReportPolicy.shift(period,range,-1);bucket=null},
+                    modifier=Modifier.clip(RoundedCornerShape(15.dp)).background(p.accent.copy(alpha=.12f))){Icon(Icons.Default.ChevronLeft,"Kỳ trước",tint=p.accent)}
+                Column(Modifier.weight(1f),horizontalAlignment=Alignment.CenterHorizontally){
+                    TextButton(onClick={
+                        DatePickerDialog(context,{_,y,m,d->anchor=LocalDate.of(y,m+1,d);bucket=null},anchor.year,anchor.monthValue-1,anchor.dayOfMonth).show()
+                    }){Text(R96StaffReportPolicy.dateLabel(range),color=p.ink,fontWeight=FontWeight.SemiBold,textAlign=TextAlign.Center,fontSize=13.sp)}
+                    TextButton(onClick={anchor=LocalDate.now(R93ParityPolicy.salonZone);bucket=null}){Text("Kỳ hiện tại",fontSize=12.sp,color=p.accent)}
+                }
+                IconButton(onClick={anchor=R96StaffReportPolicy.shift(period,range,1);bucket=null},
+                    modifier=Modifier.clip(RoundedCornerShape(15.dp)).background(p.accent.copy(alpha=.12f))){Icon(Icons.Default.ChevronRight,"Kỳ sau",tint=p.accent)}
             }
         }
         item {
             if(busy&&list==null) LinearProgressIndicator(Modifier.fillMaxWidth())
             error?.let{Text(it,color=MaterialTheme.colorScheme.error)}
             if(list!=null) {
-                Text(if(canOpen)"Đã xác minh · có thể mở lịch" else "Bản xác nhận trước · chỉ xem",fontSize=12.sp,color=p.secondary)
-                val completed=list.count{matches(it,"Hoàn thành")}
-                val active=list.count{!matches(it,"Đã hủy")}
-                Text("HOÀN THÀNH",fontSize=12.sp,color=p.accent,fontWeight=FontWeight.Bold)
-                Text("$completed / $active",fontSize=32.sp,fontWeight=FontWeight.Bold,color=p.ink)
-                LinearProgressIndicator(progress={if(active==0)0f else completed.toFloat()/active},modifier=Modifier.fillMaxWidth())
+                Text(if(canOpen)"Đã xác minh · có thể mở lịch" else if(busy)"Đang đồng bộ · chỉ xem" else "Bản xác nhận trước · chỉ xem",fontSize=12.sp,color=p.secondary)
             }else if(!busy)Text("Chưa có báo cáo được xác minh.",color=p.secondary)
             TextButton(onClick={confirmedAt=-1L;refresh++},enabled=!busy){Text("Kiểm tra lại")}
         }
         item{
-            filters.chunked(2).forEach{group->
-                Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                    group.forEach{f->Column(Modifier.weight(1f).clip(RoundedCornerShape(14.dp)).background(if(filter==f&&bucket==null)p.accent.copy(alpha=.15f)else p.surface).clickable(enabled=list!=null){filter=f;bucket=null}.padding(12.dp)){
-                        Text(list?.count{matches(it,f)}?.toString()?:"—",fontWeight=FontWeight.Bold,fontSize=22.sp,color=p.ink)
-                        Text(f,color=p.secondary,fontSize=12.sp)
-                    }}
-                    if(group.size==1)Spacer(Modifier.weight(1f))
+            val progress=R96StaffReportPolicy.progress(list?.map{R93ReportReader.category(it)})
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(21.dp)).background(
+                Brush.linearGradient(listOf(Color(.07f,.27f,.20f),Color(.15f,.43f,.32f)))).padding(17.dp),
+                verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)){
+                Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(6.dp)){
+                    Text("HOÀN THÀNH",fontSize=10.sp,fontWeight=FontWeight.Bold,letterSpacing=1.7.sp,color=Color.White)
+                    Row(verticalAlignment=Alignment.Bottom,horizontalArrangement=Arrangement.spacedBy(5.dp)){
+                        Text(progress?.completed?.toString()?:"—",fontSize=36.sp,fontWeight=FontWeight.SemiBold,color=Color.White)
+                        Text("/ "+(progress?.active?.toString()?:"—"),fontSize=17.sp,color=Color.White.copy(alpha=.82f))
+                    }
+                    Text("Tổng lịch chưa hủy",fontSize=12.sp,color=Color.White)
+                    Text((progress?.remaining?.toString()?:"—")+" lịch còn phải phục vụ",fontSize=13.sp,fontWeight=FontWeight.Medium,color=Color.White,
+                        modifier=Modifier.clip(CircleShape).background(Color.White.copy(alpha=.13f)).padding(horizontal=9.dp,vertical=6.dp))
                 }
-                Spacer(Modifier.height(6.dp))
+                Box(Modifier.size(94.dp),contentAlignment=Alignment.Center){
+                    CircularProgressIndicator(progress={(progress?.fraction?:0.0).toFloat()},modifier=Modifier.fillMaxSize(),color=Color(.87f,.82f,.65f),
+                        trackColor=Color.White.copy(alpha=.20f),strokeWidth=6.dp)
+                    Column(horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(3.dp)){
+                        Text(progress?.fraction?.let{java.text.NumberFormat.getPercentInstance().apply{maximumFractionDigits=1}.format(it)}?:"—",fontSize=20.sp,fontWeight=FontWeight.SemiBold,color=Color.White)
+                        Text("TIẾN ĐỘ",fontSize=9.sp,letterSpacing=.8.sp,color=Color.White)
+                    }
+                }
+            }
+        }
+        item{
+            R96StaffReportPolicy.summaryFilters.chunked(2).forEach{group->
+                Row(horizontalArrangement=Arrangement.spacedBy(9.dp)){
+                    group.forEach{f->
+                        val tint=when(f){"Còn lại"->Color(0xFFD98C28);"Đã đến (tổng)"->Color(0xFF21867A);"Không đến","Đã hủy"->Color(0xFFC83D43);else->p.accent}
+                        val icon=when(f){"Còn lại"->Icons.Default.Schedule;"Hoàn thành"->Icons.Default.CheckCircle;"Đã đến (tổng)"->Icons.Default.Person;"Không đến"->Icons.Default.PersonOff;"Đã hủy"->Icons.Default.EventBusy;else->Icons.Default.CalendarMonth}
+                        Column(Modifier.weight(1f).heightIn(min=96.dp).clip(RoundedCornerShape(15.dp)).background(p.surface)
+                            .border(1.dp,p.accent.copy(alpha=if(filter==f&&bucket==null).60f else .12f),RoundedCornerShape(15.dp))
+                            .clickable(enabled=list!=null){filter=f;bucket=null}.padding(13.dp),verticalArrangement=Arrangement.spacedBy(7.dp)){
+                            Row(horizontalArrangement=Arrangement.spacedBy(5.dp)){
+                                Text(R96StaffReportPolicy.summaryTitle(f),color=p.secondary,fontSize=12.sp,fontWeight=FontWeight.Medium,modifier=Modifier.weight(1f))
+                                Icon(icon,null,tint=tint,modifier=Modifier.size(22.dp))
+                            }
+                            Text(list?.count{matches(it,f)}?.toString()?:"—",fontWeight=FontWeight.SemiBold,fontSize=28.sp,color=p.ink)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(9.dp))
             }
         }
         if(list!=null)item{
@@ -400,6 +439,8 @@ internal fun R93StaffWorkReport(api:ApiClient,p:MainActivity.Palette,lifecycle:L
                     }
                 }
                 HorizontalDivider()
+                val review=list.count{matches(it,"Cần kiểm tra")}
+                if(review>0)TextButton(onClick={filter="Cần kiểm tra";bucket=null}){Text("$review lịch cần kiểm tra trạng thái",color=Color(0xFFD98C28))}
                 listOf("Chờ làm","Đang làm","Đang chờ").forEach{f->
                     Row(Modifier.fillMaxWidth().clickable{filter=f;bucket=null}.heightIn(min=36.dp),verticalAlignment=Alignment.CenterVertically){
                         Text(f,Modifier.weight(1f),color=p.secondary,fontSize=12.sp)
@@ -410,7 +451,6 @@ internal fun R93StaffWorkReport(api:ApiClient,p:MainActivity.Palette,lifecycle:L
             }
         }
         item{
-            OutlinedButton(onClick=onDirectory,modifier=Modifier.fillMaxWidth()){Text("Tra cứu khách theo lịch")}
             Row(verticalAlignment=Alignment.CenterVertically){
                 Text("Chi tiết lịch · $filter",Modifier.weight(1f),fontWeight=FontWeight.SemiBold,color=p.ink)
                 Text(if(list==null)"—" else "${visible.size} lịch",fontSize=12.sp,color=p.secondary)
@@ -441,6 +481,20 @@ internal fun R93StaffWorkReport(api:ApiClient,p:MainActivity.Palette,lifecycle:L
                     Text(R93ReportReader.category(b),color=p.accent,fontSize=12.sp)
                 }
                 if(canOpen)Icon(Icons.Default.ChevronRight,"Mở lịch",tint=p.secondary)
+            }
+        }
+        item{
+            Column(verticalArrangement=Arrangement.spacedBy(10.dp)){
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(15.dp)).background(p.surface).clickable(onClick=onDirectory).padding(14.dp),
+                    horizontalArrangement=Arrangement.spacedBy(10.dp),verticalAlignment=Alignment.CenterVertically){
+                    Icon(Icons.Default.Person,null,tint=p.accent)
+                    Column(Modifier.weight(1f)){
+                        Text("Tra cứu khách theo lịch",fontWeight=FontWeight.SemiBold,color=p.ink)
+                        Text("Bao gồm khách chưa có thẻ thành viên",fontSize=12.sp,color=p.secondary)
+                    }
+                    Icon(Icons.Default.ChevronRight,null,tint=p.secondary)
+                }
+                Text("Chỉ hiển thị lịch được máy chủ cấp quyền; không phải báo cáo doanh thu hoặc năng suất riêng từng nhân viên.",fontSize=12.sp,color=p.secondary)
             }
         }
     }

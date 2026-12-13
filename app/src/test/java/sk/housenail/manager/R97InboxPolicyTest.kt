@@ -30,6 +30,25 @@ class R97InboxPolicyTest {
         assertFalse(p.validRoute(member.copy(bookingId="b1")))
         assertFalse(p.validRoute(member.copy(memberId="invalid")))
     }
+    @Test fun receivedDatesAndCreationSourcesMatchIpa(){
+        val late=java.time.Instant.parse("2026-12-13T23:30:00Z").epochSecond
+        val early=java.time.Instant.parse("2026-12-13T10:00:00Z").epochSecond
+        val entries=listOf(row(2).copy(createdAt=late),row(1).copy(createdAt=early))
+        assertEquals(listOf(LocalDate.parse("2026-12-14"),LocalDate.parse("2026-12-13")),R97InboxPolicy.receivedGroups(entries).map{it.first})
+        assertEquals("App khách · Android",R97InboxPolicy.creationSourceLabel(row()))
+        assertEquals("Chưa xác định nguồn",R97InboxPolicy.creationSourceLabel(row().copy(source=null)))
+        assertNull(R97InboxPolicy.creationSourceLabel(row().copy(event="move")))
+        assertNull(R97InboxPolicy.creationSourceLabel(row().copy(event="cancel")))
+    }
+    @Test fun detailsAreBoundedToSevenExactDaysAndDeduplicated(){
+        val day=LocalDate.parse("2026-12-13")
+        val items=(0L..8L).map{row(100-it).copy(bookingId="b$it",date=day.plusDays(it).toString())}
+        val plan=R97InboxPolicy.detailRequests(items+items.first().copy(id=90))
+        assertEquals(7,plan.size)
+        assertEquals(setOf("b0"),plan[day.toString()])
+        assertFalse(plan.containsKey(day.plusDays(7).toString()))
+        assertTrue(R97InboxPolicy.detailRequests(emptyList()).isEmpty())
+    }
     @Test fun movedBookingLookupRespectsStaffCalendarLimit(){
         val day=LocalDate.of(2026,12,13)
         val ranges=R97InboxPolicy.bookingRanges(day)

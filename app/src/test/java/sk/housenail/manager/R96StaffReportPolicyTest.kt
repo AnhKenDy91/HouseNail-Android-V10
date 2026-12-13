@@ -27,6 +27,23 @@ class R96StaffReportPolicyTest {
         assertTrue(month.last().matches("2024-02-29","Đã hủy"))
         assertFalse(month.last().matches("2024-03-01","Hoàn thành"))
     }
+    @Test fun progressDistinguishesUnavailableAndVerifiedZero() {
+        assertNull(p.progress(null))
+        val empty=p.progress(emptyList())!!
+        assertEquals(0,empty.active);assertNull(empty.fraction)
+        val rows=p.progress(listOf("Hoàn thành","Đang làm","Cần kiểm tra","Đã hủy","Không đến"))!!
+        assertEquals(1,rows.completed);assertEquals(4,rows.active);assertEquals(1,rows.remaining)
+        assertEquals(.25,rows.fraction!!,0.000001)
+        assertNull(p.progress(listOf("Đã hủy"))!!.fraction)
+    }
+    @Test fun summaryAndPeriodControlsMatchIpa() {
+        assertEquals(listOf("Còn lại","Hoàn thành","Đã đến (tổng)","Tất cả","Không đến","Đã hủy"),p.summaryFilters)
+        assertEquals("Còn phải phục vụ",p.summaryTitle("Còn lại"))
+        val month=R93ParityPolicy.range("Tháng",LocalDate.parse("2026-12-13"))
+        assertEquals("01/12/2026 – 31/12/2026",p.dateLabel(month))
+        assertEquals(LocalDate.parse("2027-01-01"),p.shift("Tháng",month,1))
+        assertEquals(LocalDate.parse("2026-11-01"),p.shift("Tháng",month,-1))
+    }
     @Test fun confirmationExpiresAndCannotCrossReconnect() {
         assertTrue(p.current(true,4,4,1000,91000,false))
         assertFalse(p.current(true,4,4,1000,91001,false))
