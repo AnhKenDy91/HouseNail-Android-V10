@@ -20,7 +20,9 @@
     "codemagic.yaml",
     ".github/workflows/build-apk.yml",
     ".github/workflows/qa-full-audit-android.yml",
-    "app/src/test/java/sk/housenail/manager/R107MaintenanceTest.kt"
+    "app/src/test/java/sk/housenail/manager/R107MaintenanceTest.kt",
+    "app/src/main/java/sk/housenail/manager/R93LocalStore.java",
+    "app/src/main/java/sk/housenail/manager/HNVerifiedCache.java"
   ],
   "releaseStatus": "QA only; manual Codemagic build and cross-platform QA required"
 }

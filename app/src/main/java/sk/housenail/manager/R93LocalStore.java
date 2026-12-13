@@ -111,7 +111,10 @@ final class R93LocalStore {
     }
     static synchronized JSONObject display(Grant grant,String key){
         if(grant==null||!grant.same(grant()))return null;
-        return read(grant.scope,"display:"+key);
+        JSONObject result=read(grant.scope,"display:"+key);
+        // A logout or cookie rotation can occur while encrypted data is read.
+        // Recheck the local grant before exposing any previous-account data.
+        return grant.same(grant())?result:null;
     }
     static synchronized void saveTransport(HNNativeSession.Ticket ticket,long expectedGeneration,String key,JSONObject value){
         save(ticket,expectedGeneration,"transport:"+key,value);
@@ -145,7 +148,7 @@ final class R93LocalStore {
         File[] list=dir==null?null:dir.listFiles(f->f.isFile()&&f.getName().endsWith(".bin"));return list==null?new File[0]:list;
     }
     private static void prune(){
-        File[] files=files();Arrays.sort(files,Comparator.comparingLong(File::lastModified).reversed());
+        File[] files=files();Arrays.sort(files,Comparator.comparingLong(File::lastModified).reversed().thenComparing(File::getName));
         long sum=0;int count=0;long now=System.currentTimeMillis();
         for(File f:files){long n=f.length(),age=now-f.lastModified();
             if(age<0||age>=TRANSPORT_AGE||count>=64||n>BUDGET-sum)HNSealedFiles.erase(f);else{sum+=n;count++;}}
