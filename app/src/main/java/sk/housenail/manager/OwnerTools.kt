@@ -12,7 +12,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import java.time.format.DateTimeFormatter
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
@@ -312,122 +319,212 @@ internal fun OwnerTools(
 
 @Composable
 internal fun OwnerCustomerHistory(
-    phone: String,
-    request: suspend (String, JSONArray) -> JSONObject,
-    onLogin: () -> Unit,
-    onOpenCard: (String) -> Unit
+    phone:String, api:ApiClient, session:String, lifecycle:Lifecycle,
+    onLogin:()->Unit,onOpenCard:(String)->Unit
 ) {
-    val scope = rememberCoroutineScope()
-    var summary by remember(phone) { mutableStateOf<JSONObject?>(null) }
-    var rows by remember(phone) { mutableStateOf<List<JSONObject>>(emptyList()) }
-    var page by remember(phone) { mutableStateOf(1) }
-    var hasMore by remember(phone) { mutableStateOf(false) }
-    var busy by remember(phone) { mutableStateOf(false) }
-    var error by remember(phone) { mutableStateOf("") }
-    var note by remember(phone) { mutableStateOf("") }
-    var reason by remember(phone) { mutableStateOf("") }
-    var days by remember(phone) { mutableStateOf(30) }
-    var confirmRestriction by remember(phone) { mutableStateOf(false) }
-
-    suspend fun read(reset: Boolean) {
-        val requestedPage = if (reset) 1 else page + 1
-        val response = request("adminCustomerHistory", JSONArray().put(phone).put(requestedPage))
-        val profile = response.getJSONObject("summary")
-        val items = response.optJSONArray("items") ?: JSONArray()
-        val next = (0 until items.length()).mapNotNull { items.optJSONObject(it) }
-        rows = (if (reset) next else rows + next).distinctBy { it.optString("id") }
-        summary = profile
-        page = response.optInt("page", requestedPage)
-        hasMore = response.optBoolean("hasMore")
-        if (reset) note = profile.optJSONObject("control")?.optString("note").orEmpty()
+    val scope=rememberCoroutineScope()
+    val key=R96CustomerHistoryPolicy.key(phone)
+    val context=LocalContext.current
+    val manager=remember(context){context.getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager}
+    fun validatedNetwork():android.net.Network? {
+        val m=manager?:return null
+        val n=m.activeNetwork?:return null
+        return n.takeIf{m.getNetworkCapabilities(it)?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)==true}
     }
-
-    fun launch(reset: Boolean = true, update: JSONObject? = null) {
-        if (busy) return
-        error = ""
-        busy = true
-        scope.launch {
-            try {
-                if (update == null) read(reset)
-                else {
-                    val profile = request("adminSetCustomerControls", JSONArray().put(phone).put(update))
-                    summary = profile
-                    note = profile.optJSONObject("control")?.optString("note").orEmpty()
-                    reason = ""
+    var network by remember(session,key){mutableStateOf<android.net.Network?>(null)}
+    var epoch by remember(session,key){mutableLongStateOf(0L)}
+    var clock by remember(session,key){mutableLongStateOf(android.os.SystemClock.elapsedRealtime())}
+    var ticket by remember(session,key){mutableStateOf<HNNativeSession.Ticket?>(null)}
+    var confirmedAt by remember(session,key){mutableLongStateOf(-1L)}
+    var confirmedEpoch by remember(session,key){mutableLongStateOf(-1L)}
+    var summary by remember(session,key){mutableStateOf<JSONObject?>(null)}
+    var rows by remember(session,key){mutableStateOf<List<JSONObject>>(emptyList())}
+    var page by remember(session,key){mutableIntStateOf(1)}
+    var hasMore by remember(session,key){mutableStateOf(false)}
+    var busy by remember(session,key){mutableStateOf(false)}
+    var error by remember(session,key){mutableStateOf("")}
+    var note by remember(session,key){mutableStateOf("")}
+    var baseNote by remember(session,key){mutableStateOf("")}
+    var baseRevision by remember(session,key){mutableStateOf("")}
+    var reason by remember(session,key){mutableStateOf("")}
+    var days by remember(session,key){mutableIntStateOf(30)}
+    var confirmRestriction by remember(session,key){mutableStateOf(false)}
+    var refresh by remember(session,key){mutableIntStateOf(0)}
+    val dateFormat=DateTimeFormatter.ofPattern("dd/MM/yyyy")
+    fun invalidate(){ticket=null;confirmedAt=-1L;confirmRestriction=false}
+    fun current():Boolean = key!=null&&!busy&&HNNativeSession.isCurrent(ticket)&&
+        lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)&&
+        R96ReadFreshness.current(network!=null&&validatedNetwork()==network,confirmedEpoch,epoch,confirmedAt,
+            android.os.SystemClock.elapsedRealtime(),90_000L,error.isNotBlank())
+    LaunchedEffect(session,key){
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED){
+            try{
+                while(true){
+                    val next=validatedNetwork()
+                    if(next!=network){network=next;epoch++;invalidate()}
+                    clock=android.os.SystemClock.elapsedRealtime()
+                    delay(1000L)
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: ApiClient.AuthException) {
-                onLogin()
-            } catch (e: Exception) {
-                error = e.message ?: "Chưa xác nhận được dữ liệu khách hàng."
-                if (update != null) {
-                    try { read(reset = true) } catch (e: CancellationException) { throw e } catch (_: Exception) {}
-                }
-            } finally { busy = false }
+            }finally{network=null;epoch++;invalidate()}
         }
     }
-
-    LaunchedEffect(phone) { launch() }
-    val profile = summary
-    val controls = profile?.optJSONObject("control")
-    val blocked = controls?.optBoolean("blocked") == true
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text("Hồ sơ khách", style = MaterialTheme.typography.headlineSmall)
-        Text(phone)
-        TextButton(onClick = { launch() }, enabled = !busy) { Text("Làm mới hồ sơ") }
-        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
-        if (profile != null) {
-            Text("${profile.optInt("arrived")} đã đến · ${profile.optInt("noShows")} không đến · ${profile.optInt("cancelled")} đã hủy")
-            val card = profile.optJSONObject("card")
-            val cardId = card?.optString("cardId").orEmpty()
-            if (cardId.isNotBlank() && !profile.optBoolean("ambiguous")) {
-                OutlinedButton(onClick = { onOpenCard(cardId) }) { Text("Mở thẻ thành viên") }
+    suspend fun read(targetPage:Int){
+        val normalized=key?:error("Số điện thoại không hợp lệ.")
+        val expectedEpoch=epoch
+        val expectedNetwork=validatedNetwork()?:throw java.io.IOException("No validated network")
+        val credential=HNNativeSession.current()
+        val disk=R93LocalStore.generation()
+        val (profile,merged,actualPage,more)=withContext(Dispatchers.IO){
+            val identity=api.verifiedSessionScope()
+            check(identity.startsWith("owner\n")&&HNNativeSession.isCurrent(credential))
+            var first:JSONObject?=null
+            val resultRows=mutableListOf<JSONObject>()
+            var last=0
+            var hasNext=false
+            for(requested in 1..targetPage.coerceIn(1,R96CustomerHistoryPolicy.maxPages)){
+                val response=api.callForSession(credential,"adminCustomerHistory",JSONArray().put(normalized).put(requested))
+                val customer=response.getJSONObject("summary")
+                val next=response.opt("hasMore") as? Boolean
+                require(R96CustomerHistoryPolicy.validPage(requested,response.optInt("page",-1),normalized,customer.opt("phoneKey") as? String,next))
+                if(first==null)first=customer
+                val items=response.getJSONArray("items")
+                require(items.length()<=R96CustomerHistoryPolicy.maxRows-resultRows.size)
+                for(i in 0 until items.length()){
+                    val row=items.getJSONObject(i)
+                    require(row.opt("localSnapshotOnly")!=true)
+                    resultRows.add(row)
+                }
+                last=requested;hasNext=next==true
+                if(!hasNext)break
             }
-            if (controls != null && controls.has("revision")) {
-                OutlinedTextField(note, { note = it.take(500) }, label = { Text("Ghi chú nội bộ") },
-                    enabled = !busy, modifier = Modifier.fillMaxWidth())
-                Button(enabled = !busy && note != controls.optString("note"), onClick = {
-                    launch(update = JSONObject().put("scope", "note").put("note", note)
-                        .put("expectedRevision", controls.optString("revision")))
-                }) { Text("Lưu ghi chú") }
-                Text(if (blocked) "Đang chặn đặt lịch" else "Được đặt lịch")
-                if (!blocked) {
-                    OutlinedTextField(reason, { reason = it.take(500) }, label = { Text("Lý do chặn số") }, enabled = !busy)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(7, 30, 0).forEach { length ->
-                            FilterChip(selected = days == length, onClick = { days = length },
-                                label = { Text(if (length == 0) "Đến khi mở" else "$length ngày") }, enabled = !busy)
+            require(R96CustomerHistoryPolicy.validRows(resultRows.map{it.optString("id")},resultRows.map{it.optString("date")}))
+            check(HNNativeSession.isCurrent(credential)&&api.verifiedSessionScope()==identity&&HNNativeSession.isCurrent(credential))
+            val customer=requireNotNull(first)
+            val safeRows=JSONArray()
+            resultRows.forEach{r->
+                safeRows.put(JSONObject().put("date",r.optString("date")).put("time",r.optString("time"))
+                    .put("endTime",r.optString("endTime")).put("service",r.optString("service"))
+                    .put("category",R93ReportReader.category(r)).put("localSnapshotOnly",true))
+            }
+            val safe=JSONObject().put("label","•••• "+normalized.takeLast(4)).put("page",last).put("hasMore",hasNext)
+                .put("rows",safeRows)
+            listOf("total","arrived","checkedIn","noShows","cancelled").forEach{k->
+                val n=customer.opt(k) as? Number
+                if(n!=null&&n.toLong() in 0L..Int.MAX_VALUE.toLong())safe.put(k,n.toInt())
+            }
+            R93LocalStore.saveDisplay(credential,disk,"history:"+normalized,safe)
+            R93LocalStore.saveDisplay(credential,disk,"history:latest",safe)
+            HistoryRead(customer,resultRows,last,hasNext)
+        }
+        check(epoch==expectedEpoch&&validatedNetwork()==expectedNetwork&&HNNativeSession.isCurrent(credential))
+        val nextControls=profile.optJSONObject("control")
+        val nextNote=nextControls?.optString("note").orEmpty()
+        if(note==baseNote||summary==null){note=nextNote;baseNote=nextNote;baseRevision=nextControls?.optString("revision").orEmpty()}
+        else if(baseRevision!=nextControls?.optString("revision").orEmpty()){
+            // A draft from an old revision may be kept but must be consciously reloaded.
+            error="Ghi chú đã thay đổi ở thiết bị khác. Hãy tải lại trước khi lưu."
+            invalidate()
+            return
+        }
+        if(summary?.toString()!=profile.toString())summary=profile
+        if(rows.map{it.toString()}!=merged.map{it.toString()})rows=merged
+        page=actualPage;hasMore=more;error=""
+        ticket=credential;confirmedEpoch=expectedEpoch;confirmedAt=android.os.SystemClock.elapsedRealtime()
+    }
+    fun launch(reset:Boolean=true,update:JSONObject?=null){
+        if(busy||key==null)return
+        val normalized=key
+        val credential=ticket
+        if(update!=null&&(!current()||credential==null))return
+        busy=true
+        scope.launch{
+            try{
+                if(update!=null){
+                    invalidate()
+                    withContext(Dispatchers.IO){
+                        val expected=requireNotNull(credential)
+                        check(HNNativeSession.isCurrent(expected)&&api.verifyOwnerSession()=="owner"&&HNNativeSession.isCurrent(expected))
+                        api.callForSession(expected,"adminSetCustomerControls",JSONArray().put(normalized).put(update))
+                    }
+                    // Refresh all loaded pages and controls before permitting another write.
+                    reason="";baseNote=note
+                }
+                read(if(reset)page else page+1)
+            }catch(e:CancellationException){throw e}
+            catch(_:ApiClient.AuthException){summary=null;rows=emptyList();invalidate();onLogin()}
+            catch(e:Exception){
+                invalidate()
+                if(e !is java.io.IOException){summary=null;rows=emptyList();page=1;hasMore=false}
+                error=if(update==null)"Chưa xác minh được hồ sơ. Hãy đồng bộ lại." else "Chưa xác nhận được thao tác. Tải lại và kiểm tra trước khi thử."
+            }finally{busy=false}
+        }
+    }
+    LaunchedEffect(session,key,epoch,refresh){
+        if(key==null)return@LaunchedEffect
+        if(network==null){invalidate();error="Ngoại tuyến · chỉ xem dữ liệu đã tải.";return@LaunchedEffect}
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED){
+            while(true){if(!busy&&!confirmRestriction&&note==baseNote)launch();delay(45_000L)}
+        }
+    }
+    val profile=summary
+    val controls=profile?.optJSONObject("control")
+    val blocked=controls?.optBoolean("blocked")==true
+    // Reading the monotonic clock state makes expiration visible even without new network responses.
+    val ready=clock>=0L&&current()
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement=Arrangement.spacedBy(10.dp)){
+        Text("Hồ sơ khách",style=MaterialTheme.typography.headlineSmall)
+        Text(phone)
+        TextButton(onClick={if(!busy){note=baseNote;refresh++}},enabled=!busy){Text("Làm mới hồ sơ")}
+        if(busy&&profile==null)LinearProgressIndicator(Modifier.fillMaxWidth())
+        if(profile!=null&&!ready)Text("Bản xác nhận trước · chỉ xem",style=MaterialTheme.typography.bodySmall)
+        if(error.isNotBlank())Text(error,color=MaterialTheme.colorScheme.error)
+        if(profile!=null){
+            Text("${profile.optInt("arrived")} hoàn thành · ${profile.optInt("noShows")} không đến · ${profile.optInt("cancelled")} đã hủy")
+            val cardId=profile.optJSONObject("card")?.optString("cardId").orEmpty()
+            if(cardId.isNotBlank()&&!profile.optBoolean("ambiguous")){
+                OutlinedButton(onClick={if(current())onOpenCard(cardId)},enabled=ready){Text("Mở thẻ thành viên")}
+            }
+            if(controls!=null&&controls.has("revision")){
+                OutlinedTextField(note,{note=it.take(500)},label={Text("Ghi chú nội bộ")},enabled=ready,modifier=Modifier.fillMaxWidth())
+                Button(enabled=ready&&note!=baseNote&&baseRevision==controls.optString("revision"),onClick={
+                    launch(update=JSONObject().put("scope","note").put("note",note).put("expectedRevision",baseRevision))
+                }){Text("Lưu ghi chú")}
+                Text(if(blocked)"Đang chặn đặt lịch" else "Được đặt lịch")
+                if(!blocked){
+                    OutlinedTextField(reason,{reason=it.take(500)},label={Text("Lý do chặn số")},enabled=ready)
+                    Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){
+                        listOf(7,30,0).forEach{length->
+                            FilterChip(selected=days==length,onClick={days=length},label={Text(if(length==0)"Đến khi mở" else "$length ngày")},enabled=ready)
                         }
                     }
                 }
-                OutlinedButton(onClick = { confirmRestriction = true }, enabled = !busy && (blocked || reason.isNotBlank())) {
-                    Text(if (blocked) "Mở chặn số" else "Chặn đặt lịch")
+                OutlinedButton(onClick={if(current())confirmRestriction=true},enabled=ready&&(blocked||reason.isNotBlank())){
+                    Text(if(blocked)"Mở chặn số" else "Chặn đặt lịch")
                 }
             }
         }
         HorizontalDivider()
-        Text("Lịch sử đặt hẹn", style = MaterialTheme.typography.titleMedium)
-        rows.forEach { row ->
-            Text(row.optString("date") + " · " + row.optString("time") + " · " + row.optString("service"))
+        Text("Lịch sử đặt hẹn",style=MaterialTheme.typography.titleMedium)
+        rows.forEach{row->
+            val date=runCatching{LocalDate.parse(row.optString("date")).format(dateFormat)}.getOrDefault(row.optString("date"))
+            Text(date+" · "+row.optString("time")+" · "+row.optString("service"))
+            Text(R93ReportReader.category(row),style=MaterialTheme.typography.bodySmall)
         }
-        if (hasMore) TextButton(onClick = { launch(reset = false) }, enabled = !busy) { Text("Tải thêm lịch") }
+        if(hasMore&&page<R96CustomerHistoryPolicy.maxPages)TextButton(onClick={if(current())launch(reset=false)},enabled=ready){Text("Tải thêm lịch")}
+        if(hasMore&&page>=R96CustomerHistoryPolicy.maxPages)Text("Đã đến giới hạn lưu lịch sử trên thiết bị.")
     }
-    if (confirmRestriction && controls != null) AlertDialog(
-        onDismissRequest = { confirmRestriction = false },
-        title = { Text(if (blocked) "Mở chặn số?" else "Chặn số đặt lịch?") },
-        text = { Text("Lịch hiện có vẫn được giữ.") },
-        confirmButton = {
-            TextButton(onClick = {
-                confirmRestriction = false
-                launch(update = JSONObject().put("scope", "phone").put("locked", !blocked)
-                    .put("reason", if (blocked) "" else reason.trim())
-                    .put("days", if (blocked) 0 else days)
-                    .put("expectedRevision", controls.optString("revision")))
-            }) { Text("Xác nhận") }
-        },
-        dismissButton = { TextButton(onClick = { confirmRestriction = false }) { Text("Hủy") } }
-    )
+    if(confirmRestriction&&controls!=null&&ready)AlertDialog(
+        onDismissRequest={confirmRestriction=false},
+        title={Text(if(blocked)"Mở chặn số?" else "Chặn số đặt lịch?")},
+        text={Text("Lịch hiện có vẫn được giữ.")},
+        confirmButton={TextButton(onClick={
+            confirmRestriction=false
+            if(current())launch(update=JSONObject().put("scope","phone").put("locked",!blocked)
+                .put("reason",if(blocked)"" else reason.trim()).put("days",if(blocked)0 else days)
+                .put("expectedRevision",controls.optString("revision")))
+        }){Text("Xác nhận")}},
+        dismissButton={TextButton(onClick={confirmRestriction=false}){Text("Hủy")}})
 }
+
+private data class HistoryRead(val profile:JSONObject,val rows:List<JSONObject>,val page:Int,val more:Boolean)

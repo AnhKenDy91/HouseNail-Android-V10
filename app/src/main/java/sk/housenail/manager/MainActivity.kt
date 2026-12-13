@@ -984,8 +984,7 @@ class MainActivity : ComponentActivity() {
                                 screen == "booking-control" -> BookingControlScreen(p)
                                 screen == "website-access" -> WebsiteAccessScreen(p)
                                 !staffAccount && screen.startsWith("customer-history:") -> OwnerCustomerHistory(
-                                    screen.substringAfter(':'),
-                                    { action, args -> withContext(Dispatchers.IO) { api.call(action, args) } },
+                                    screen.substringAfter(':'),api,r93Session,lifecycle,
                                     ::openLogin, { selectedMember = it }
                                 )
                                 !staffAccount && screen.startsWith("owner-tools:") -> OwnerTools(

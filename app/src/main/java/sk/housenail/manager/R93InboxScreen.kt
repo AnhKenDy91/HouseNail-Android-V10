@@ -72,6 +72,27 @@ internal fun R93InboxScreen(api:ApiClient,p:MainActivity.Palette,session:String,
     var selected by remember(session){mutableStateOf<R93InboxStore.Notice?>(null)}
     var preview by remember(session){mutableStateOf<JSONObject?>(null)}
     var checkedAt by remember(session){mutableStateOf<Long?>(null)}
+    var checkedElapsed by remember(session){mutableLongStateOf(-1L)}
+    var checkedNetwork by remember(session){mutableStateOf<android.net.Network?>(null)}
+    val manager=remember(context){context.getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager}
+    fun validatedNetwork():android.net.Network?{
+        val m=manager?:return null
+        val n=m.activeNetwork?:return null
+        return n.takeIf{m.getNetworkCapabilities(it)?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)==true}
+    }
+    var currentNetwork by remember(session){mutableStateOf<android.net.Network?>(null)}
+    var elapsed by remember(session){mutableLongStateOf(android.os.SystemClock.elapsedRealtime())}
+    LaunchedEffect(session,foreground){
+        if(!foreground)return@LaunchedEffect
+        while(true){
+            val next=validatedNetwork()
+            if(next!=currentNetwork){currentNetwork=next;checkedElapsed=-1L;checkedNetwork=null}
+            elapsed=android.os.SystemClock.elapsedRealtime()
+            kotlinx.coroutines.delay(1000L)
+        }
+    }
+    fun previewCurrent(now:Long):Boolean=foreground&&HNNativeSession.isCurrent(credential)&&checkedNetwork!=null&&
+        checkedNetwork==validatedNetwork()&&checkedElapsed>=0&&now>=checkedElapsed&&now-checkedElapsed<=60_000L
     var busy by remember(session){mutableStateOf(false)}
     var detailBusy by remember(session){mutableStateOf(false)}
     var error by remember(session){mutableStateOf<String?>(null)}
@@ -80,7 +101,7 @@ internal fun R93InboxScreen(api:ApiClient,p:MainActivity.Palette,session:String,
     DisposableEffect(lifecycle,session){
         val observer=LifecycleEventObserver{_,event->when(event){
             Lifecycle.Event.ON_RESUME->foreground=true
-            Lifecycle.Event.ON_PAUSE,Lifecycle.Event.ON_STOP->{foreground=false;selected=null;preview=null;checkedAt=null}
+            Lifecycle.Event.ON_PAUSE,Lifecycle.Event.ON_STOP->{foreground=false;selected=null;preview=null;checkedAt=null;checkedElapsed=-1L;checkedNetwork=null}
             else->Unit
         }}
         lifecycle.addObserver(observer);onDispose{lifecycle.removeObserver(observer)}
@@ -102,11 +123,12 @@ internal fun R93InboxScreen(api:ApiClient,p:MainActivity.Palette,session:String,
             catch(_:Exception){error="Chưa cập nhật được trạng thái đã đọc."}
         }
     }
-    LaunchedEffect(session,selected?.id){
-        preview=null;checkedAt=null;detailError=null
+    LaunchedEffect(session,selected?.id,currentNetwork){
+        preview=null;checkedAt=null;checkedElapsed=-1L;checkedNetwork=null;detailError=null
         val item=selected?:return@LaunchedEffect
         val ticket=credential?:return@LaunchedEffect
         if(!foreground||!HNNativeSession.isCurrent(ticket))return@LaunchedEffect
+        val expectedNetwork=validatedNetwork()?:run{detailError="Mất kết nối. Chưa thể xác minh lịch.";return@LaunchedEffect}
         detailBusy=true
         try{
             val booking=withContext(Dispatchers.IO){
@@ -126,12 +148,13 @@ internal fun R93InboxScreen(api:ApiClient,p:MainActivity.Palette,session:String,
                         found=row;break
                     }
                 }
-                check(HNNativeSession.isCurrent(ticket)&&api.verifiedSessionScope()==identity)
+                check(HNNativeSession.isCurrent(ticket)&&api.verifiedSessionScope()==identity&&HNNativeSession.isCurrent(ticket))
                 found
             }
+            if(!foreground||validatedNetwork()!=expectedNetwork||!HNNativeSession.isCurrent(ticket))return@LaunchedEffect
             preview=booking
             if(booking==null)detailError="Chưa tìm được lịch trong phạm vi kiểm tra. Lịch có thể đã đổi ngày hoặc bị xóa."
-            else checkedAt=System.currentTimeMillis()
+            else{checkedAt=System.currentTimeMillis();checkedElapsed=android.os.SystemClock.elapsedRealtime();checkedNetwork=expectedNetwork}
         }catch(e:CancellationException){throw e}
         catch(e:ApiClient.AuthException){onLogin()}
         catch(_:Exception){detailError="Chưa xác minh được lịch. Kết nối lại trước khi mở chi tiết."}
@@ -200,7 +223,7 @@ internal fun R93InboxScreen(api:ApiClient,p:MainActivity.Palette,session:String,
             if(detailBusy)LinearProgressIndicator(Modifier.fillMaxWidth())
             preview?.let{row->
                 HorizontalDivider()
-                Text("DỮ LIỆU ĐÃ XÁC MINH",fontWeight=FontWeight.Bold,fontSize=11.sp,color=p.accent)
+                Text(if(previewCurrent(elapsed))"DỮ LIỆU ĐÃ XÁC MINH" else "BẢN XÁC NHẬN TRƯỚC · CHỈ XEM",fontWeight=FontWeight.Bold,fontSize=11.sp,color=p.accent)
                 checkedAt?.let{Text("Kiểm tra: "+formatNoticeStamp(it),fontSize=12.sp,color=p.secondary)}
                 Text(row.optString("name").ifBlank{"Khách hàng"},fontWeight=FontWeight.SemiBold,color=p.ink)
                 Text(row.optString("service"),color=p.ink)
@@ -211,9 +234,9 @@ internal fun R93InboxScreen(api:ApiClient,p:MainActivity.Palette,session:String,
         }},dismissButton={TextButton(onClick={selected=null}){Text("Quay lại")}},
             confirmButton={TextButton(onClick={
                 val row=preview
-                if(row!=null&&foreground&&credential?.let(HNNativeSession::isCurrent)==true&&(checkedAt?.let{System.currentTimeMillis()-it in 0L..60_000L}==true)){
+                if(row!=null&&previewCurrent(android.os.SystemClock.elapsedRealtime())){
                     selected=null;onBooking(row)
                 }else{detailError="Dữ liệu đã hết hạn. Đóng và mở lại để kiểm tra."}
-            },enabled=!detailBusy&&preview!=null){Text("Xem lịch hẹn")}})
+            },enabled=!detailBusy&&preview!=null&&previewCurrent(elapsed)){Text("Xem lịch hẹn")}})
     }
 }

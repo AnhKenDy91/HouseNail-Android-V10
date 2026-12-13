@@ -27,11 +27,13 @@ internal fun R93OfflineScreen(p:MainActivity.Palette,grant:R93LocalStore.Grant,o
     var section by remember(grant){mutableStateOf("Lịch")}
     var day by remember(grant){mutableStateOf(LocalDate.now(R93ParityPolicy.salonZone))}
     var memberPage by remember(grant){mutableIntStateOf(1)}
+    var historyInput by remember(grant){mutableStateOf("")}
+    var historyPhone by remember(grant){mutableStateOf<String?>(null)}
     var period by remember(grant){mutableStateOf("Gần nhất")}
     var reportAnchor by remember(grant){mutableStateOf(LocalDate.now(R93ParityPolicy.salonZone))}
     val reportRange=if(period=="Gần nhất")null else R93ParityPolicy.range(period,reportAnchor)
-    var data by remember(grant,section,day,memberPage,period,reportRange){mutableStateOf<JSONObject?>(null)}
-    var loaded by remember(grant,section,day,memberPage,period,reportRange){mutableStateOf(false)}
+    var data by remember(grant,section,day,memberPage,period,reportRange,historyPhone){mutableStateOf<JSONObject?>(null)}
+    var loaded by remember(grant,section,day,memberPage,period,reportRange,historyPhone){mutableStateOf(false)}
     var active by remember(grant){mutableStateOf(true)}
     var query by remember(grant,section){mutableStateOf("")}
     val stamp=DateTimeFormatter.ofPattern("dd/MM/yyyy · HH:mm").withZone(R93ParityPolicy.salonZone)
@@ -43,11 +45,12 @@ internal fun R93OfflineScreen(p:MainActivity.Palette,grant:R93LocalStore.Grant,o
             delay(1000)
         }
     }
-    LaunchedEffect(grant,section,day,memberPage,period,reportRange){
+    LaunchedEffect(grant,section,day,memberPage,period,reportRange,historyPhone){
         val prefix=if(grant.staff())"staff-report" else "report"
         val slot=when(section){
             "Lịch"->"calendar:"+day
             "Khách"->"members:"+memberPage
+            "Lịch sử"->if(grant.staff())return@LaunchedEffect else historyPhone?.let{"history:"+it}?:"history:latest"
             else->reportRange?.let{"$prefix:${it.from}:${it.to}"}?:"$prefix:latest"
         }
         data=withContext(Dispatchers.IO){
@@ -69,7 +72,7 @@ internal fun R93OfflineScreen(p:MainActivity.Palette,grant:R93LocalStore.Grant,o
             Button(onClick=onReconnect,modifier=Modifier.weight(1f)){Text("Kết nối lại")}
         }
         Row(horizontalArrangement=Arrangement.spacedBy(5.dp)){
-            listOf("Lịch","Khách","Báo cáo").forEach{s->
+            (listOf("Lịch","Khách","Báo cáo")+(if(grant.staff())emptyList()else listOf("Lịch sử"))).forEach{s->
                 FilterChip(selected=section==s,onClick={section=s;query=""},label={Text(s)},modifier=Modifier.weight(1f))
             }
         }
@@ -87,6 +90,19 @@ internal fun R93OfflineScreen(p:MainActivity.Palette,grant:R93LocalStore.Grant,o
                 val size=value?.optInt("pageSize",0)?:0
                 val total=value?.optInt("total",0)?:0
                 TextButton(onClick={memberPage++;query=""},enabled=memberPage<100&&size>0&&memberPage.toLong()*size<total){Text("Sau")}
+            }
+        }
+        if(section=="Lịch sử"&&!grant.staff()){
+            OutlinedTextField(historyInput,{historyInput=it.take(24)},label={Text("Số điện thoại đã xem trước đó")},singleLine=true,modifier=Modifier.fillMaxWidth())
+            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                TextButton(onClick={historyPhone=null;historyInput=""}){Text("Gần nhất")}
+                Button(onClick={historyPhone=R96CustomerHistoryPolicy.key(historyInput)},enabled=R96CustomerHistoryPolicy.key(historyInput)!=null){Text("Tìm lịch sử")}
+            }
+            value?.let{v->
+                Text("Khách "+v.optString("label")+" · "+v.optInt("page")+" trang đã lưu",color=p.ink)
+                Text("Hoàn thành: "+(if(v.has("arrived"))v.optInt("arrived").toString()else "—")+
+                    " · Không đến: "+(if(v.has("noShows"))v.optInt("noShows").toString()else "—"),color=p.secondary,fontSize=12.sp)
+                if(v.optBoolean("hasMore"))Text("Chưa lưu toàn bộ lịch sử.",color=p.secondary,fontSize=12.sp)
             }
         }
         if(section=="Báo cáo"){
@@ -122,8 +138,9 @@ internal fun R93OfflineScreen(p:MainActivity.Palette,grant:R93LocalStore.Grant,o
                 if(visible.isEmpty())item{Text("Không có mục phù hợp trong bản đã lưu.",color=p.secondary)}
                 items(visible){row->
                     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.surface).padding(12.dp)){
-                        Text(row.optString("name").ifBlank{"Khách hàng"},color=p.ink,fontWeight=FontWeight.SemiBold)
-                        if(section=="Lịch"){
+                        Text(if(section=="Lịch sử")runCatching{LocalDate.parse(row.optString("date")).format(dayFormat)}.getOrDefault(row.optString("date"))
+                            else row.optString("name").ifBlank{"Khách hàng"},color=p.ink,fontWeight=FontWeight.SemiBold)
+                        if(section=="Lịch"||section=="Lịch sử"){
                             Text(row.optString("time")+" – "+row.optString("endTime")+" · "+row.optString("category"),color=p.accent,fontSize=13.sp)
                             Text(row.optString("service"),color=p.secondary,fontSize=12.sp)
                         }else{
