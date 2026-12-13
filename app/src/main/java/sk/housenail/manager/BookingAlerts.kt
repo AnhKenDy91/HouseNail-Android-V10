@@ -74,6 +74,8 @@ object BookingAlerts {
     private const val KEY_REGISTERED_AT = "server_fcm_registered_at_v2"
     private val grantQueue = Executors.newSingleThreadExecutor()
     private val grantGeneration = AtomicLong(0)
+    private val scanGeneration=AtomicLong(0)
+    private var lastAcceptedScan=0L
     private val pendingRegistration = java.util.concurrent.atomic.AtomicBoolean(false)
     private val refreshAfter = TimeUnit.HOURS.toMillis(12)
 
@@ -146,6 +148,7 @@ object BookingAlerts {
             grantGeneration.incrementAndGet()
             clearGrant(ctx)
             R93InboxStore.clear(ctx)
+            R93NoticeBaseline.clear(ctx)
             p.edit().remove(KEY_SEEN).remove(KEY_CHANGE_SEEN).remove(KEY_PRIMED).apply()
         }
         p.edit().putBoolean(KEY_ACTIVE, true).putBoolean(KEY_STAFF, staff).apply()
@@ -165,7 +168,10 @@ object BookingAlerts {
         val ctx = context.applicationContext
         val wasEnabled = enabled(ctx)
         val edit = prefs(ctx).edit().putBoolean(KEY_ENABLED, value)
-        if (!wasEnabled && value) edit.remove(KEY_SEEN).remove(KEY_CHANGE_SEEN).remove(KEY_PRIMED)
+        if (!wasEnabled && value) {
+            edit.remove(KEY_SEEN).remove(KEY_CHANGE_SEEN).remove(KEY_PRIMED)
+            R93NoticeBaseline.clear(ctx)
+        }
         edit.apply()
         if (value && loggedIn(ctx)) {
             start(ctx)
@@ -204,6 +210,7 @@ object BookingAlerts {
         safeWorkManager(ctx)?.cancelUniqueWork(WORK_NAME)
         NotificationManagerCompat.from(ctx).cancelAll()
         R93InboxStore.clear(ctx)
+        R93NoticeBaseline.clear(ctx)
     }
 
     /** First run: snapshot silently; subsequent scans alert only on unseen booking IDs. */
@@ -215,6 +222,7 @@ object BookingAlerts {
         val from = if (staff) today else today.minusDays(7)
         val to = today.plusDays(if (staff) 30 else 180)
         val generation = grantGeneration.get()
+        val scan=scanGeneration.incrementAndGet()
         val api=ApiClient()
         val ticket=HNNativeSession.current()
         val identity=api.verifiedSessionScope()
@@ -227,13 +235,23 @@ object BookingAlerts {
             row.getString("id").also{require(it.isNotBlank())}
         }
         require(ids.distinct().size==ids.size)
-        reconcile(ctx, rows,ticket,generation)
+        reconcile(ctx, rows,ticket,generation,scan)
         if (!fcmServerRegistered(ctx)) initializeFcmAndSync(ctx)
     }
 
     @Synchronized
-    private fun reconcile(context: Context, rows: JSONArray,ticket:HNNativeSession.Ticket,generation:Long) {
-        if (!enabled(context) || !loggedIn(context)||generation!=grantGeneration.get()||!HNNativeSession.isCurrent(ticket)) return
+    private fun reconcile(context: Context, rows: JSONArray,ticket:HNNativeSession.Ticket,generation:Long,scan:Long) {
+        if (!enabled(context) || !loggedIn(context)||generation!=grantGeneration.get()||!HNNativeSession.isCurrent(ticket)||scan<=lastAcceptedScan) return
+        lastAcceptedScan=scan
+        val changes=R93NoticeBaseline.observe(context,ticket,rows)
+        val bookings=R93ReportReader.rows(rows).associateBy{it.optString("id")}
+        var emitted=0
+        for(change in changes){
+            val booking=bookings[change.id]?:continue
+            if(booking.optLong("version",-1)!=change.version)continue
+            postVerifiedChange(context,booking,change.event,change.version,generation,ticket,requireFcm=false,notify=emitted<5)
+            emitted++
+        }
         val p = prefs(context)
         val wasPrimed = p.getBoolean(KEY_PRIMED, false)
         val seen = p.getStringSet(KEY_SEEN, emptySet())?.toMutableSet() ?: mutableSetOf()
@@ -326,10 +344,9 @@ object BookingAlerts {
     }
 
     @Synchronized
-    private fun postVerifiedChange(context: Context, booking: JSONObject, event: String, version: Long, generation: Long,ticket:HNNativeSession.Ticket) {
-        if (generation != grantGeneration.get() || !HNNativeSession.isCurrent(ticket)||!fcmServerRegistered(context)) return
-        R93InboxStore.record(context,ticket,booking,event)
-        if(!canNotify(context))return
+    private fun postVerifiedChange(context: Context, booking: JSONObject, event: String, version: Long, generation: Long,ticket:HNNativeSession.Ticket,requireFcm:Boolean=true,notify:Boolean=true) {
+        if (generation != grantGeneration.get() || !HNNativeSession.isCurrent(ticket)||!enabled(context)||!loggedIn(context)||(requireFcm&&!fcmServerRegistered(context))) return
+        val recorded=R93InboxStore.record(context,ticket,booking,event)
         val id = booking.optString("id")
         val key = "$event:$id:$version"
         val p = prefs(context)
@@ -345,8 +362,10 @@ object BookingAlerts {
         }
         recent.put(key)
         p.edit().putString(KEY_CHANGE_SEEN, recent.toString()).apply()
-        post(context, id, booking.optString("date"), booking.optString("time"),
-            booking.optString("name"), booking.optString("service"), false, event)
+        if(recorded&&notify&&canNotify(context)&&HNNativeSession.isCurrent(ticket)&&generation==grantGeneration.get()){
+            post(context, id, booking.optString("date"), booking.optString("time"),
+                booking.optString("name"), booking.optString("service"), false, event)
+        }
     }
 
     private fun post(

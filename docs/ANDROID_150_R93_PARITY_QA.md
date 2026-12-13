@@ -50,7 +50,7 @@ The IPA is not converted into an APK. Android remains native Kotlin/Compose, usi
 
 ## Native Android device inbox fallback
 - A native bell badge, date-grouped list, unread/new/move/cancel filters, exact seen-ID read marking and centered booking preview are implemented for the verified local FCM/polling event history. Retention is 30 days, up to 300 records, encrypted and bound to the verified account. Preview rechecks booking identity and date from the backend; logout clears device history.
-- The iOS `adminPushInbox` uses an APNs token and environment. Android's FCM registration contract does not establish an equivalent authoritative inbox endpoint. Do not send an FCM token to the APNs inbox or invent a backend API. The Android UI explicitly labels its history as device-local; server inbox/member-card creation events, move/cancel polling without FCM, and device-specific badge behavior remain unverified/incomplete.
+- The iOS `adminPushInbox` uses an APNs token and environment. Android's FCM registration contract does not establish an equivalent authoritative inbox endpoint. Do not send an FCM token to the APNs inbox or invent a backend API. The Android UI explicitly labels its history as device-local; server inbox/member-card creation events, and device-specific badge behavior remain unverified/incomplete. Move/cancel polling implemented; verify on staging.
 - CI run 49073668032 succeeded (encrypted snapshots and offline reader). The later manual-visit and inbox commits require their own successful builds.
 
 ## Manager account security
@@ -61,6 +61,10 @@ The IPA is not converted into an APK. Android remains native Kotlin/Compose, usi
 ## Owner-only system health and integrity
 - Native diagnostics implement the iOS R92 `adminSystemHealth` and `adminIntegrityAudit` contracts with verified owner scope, strict schema checking, explicit unavailable metrics and no data repair or mutation. Device/staging verification is required.
 - Password entry blocks screenshots while open; native credential invalidation forces reauthentication even if a user leaves the password screen before the response arrives.
+
+## Notification polling fallback
+- Bounded encrypted booking observations detect a move or cancellation only when the same booking has a strictly higher verified version and changed time/date or canceled status. Missing rows, initial snapshots, unchanged schedules, and stale responses do not produce change alerts. FCM and polling use the same event identity; system alerts are suppressed for duplicate recorded events. Added pure Kotlin regression tests.
+- Still requires real FCM configuration, backend inbox contract verification and device/staging delivery tests. Device-local history is not a server delivery receipt.
 
 ## Release blockers / remaining parity work
 - Offline history/detail coverage, offline grant/UI lifecycle and durable SmartSync/report storage real-device verification. Native encrypted conditional cache and storage controls now implemented; still require device verification.
