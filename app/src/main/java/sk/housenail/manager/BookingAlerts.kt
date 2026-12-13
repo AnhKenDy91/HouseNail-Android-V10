@@ -83,6 +83,9 @@ object BookingAlerts {
     private val grantGeneration = AtomicLong(0)
     private val scanGeneration=AtomicLong(0)
     private var lastAcceptedScan=0L
+    private val scanBusyR102 = java.util.concurrent.atomic.AtomicBoolean(false)
+    private data class ScanVersionR102(val generation: Long, val identity: String, val from: LocalDate, val to: LocalDate, val version: R102LiveVersion)
+    @Volatile private var scanVersionR102: ScanVersionR102? = null
     private val pendingRegistration = java.util.concurrent.atomic.AtomicBoolean(false)
     private val refreshAfter = TimeUnit.HOURS.toMillis(12)
 
@@ -227,6 +230,11 @@ object BookingAlerts {
 
     /** First run: snapshot silently; subsequent scans alert only on unseen booking IDs. */
     fun checkNow(context: Context) {
+        if (!scanBusyR102.compareAndSet(false, true)) return
+        try { checkChangedBookingsR102(context) }
+        finally { scanBusyR102.set(false) }
+    }
+    private fun checkChangedBookingsR102(context: Context) {
         val ctx = context.applicationContext
         if (!enabled(ctx) || !loggedIn(ctx)) return
         val today = LocalDate.now(ZoneId.of("Europe/Bratislava"))
@@ -239,7 +247,17 @@ object BookingAlerts {
         val ticket=HNNativeSession.current()
         val identity=api.verifiedSessionScope()
         if(!HNNativeSession.isCurrent(ticket)||!activeScope(ctx,ticket)||identity.startsWith("staff\n")!=staff)return
+        val before = R102LiveVersion.read(api, ticket, identity)
+        val candidate = before?.let { ScanVersionR102(generation, identity, from, to, it) }
+        if (candidate != null && candidate == scanVersionR102 && prefs(ctx).getBoolean(KEY_PRIMED, false) &&
+            generation == grantGeneration.get() && HNNativeSession.isCurrent(ticket) && activeScope(ctx,ticket)) {
+            if (!fcmServerRegistered(ctx)) initializeFcmAndSync(ctx)
+            return
+        }
+        scanVersionR102 = null
         val rows=api.callForSession(ticket,"adminList",JSONArray().put(from.toString()).put(to.toString())).getJSONArray("_value")
+        val after = if (before == null) null else try { R102LiveVersion.read(api, ticket, identity) }
+            catch (_: java.io.IOException) { null }
         if(generation!=grantGeneration.get()||!HNNativeSession.isCurrent(ticket)||api.verifiedSessionScope()!=identity||!activeScope(ctx,ticket))return
         val ids=R93ReportReader.rows(rows).map{row->
             val day=LocalDate.parse(row.getString("date"))
@@ -248,6 +266,8 @@ object BookingAlerts {
         }
         require(ids.distinct().size==ids.size)
         reconcile(ctx, rows,ticket,generation,scan)
+        if (candidate != null && before == after && generation == grantGeneration.get() &&
+            HNNativeSession.isCurrent(ticket) && activeScope(ctx,ticket)) scanVersionR102 = candidate
         if (!fcmServerRegistered(ctx)) initializeFcmAndSync(ctx)
     }
 

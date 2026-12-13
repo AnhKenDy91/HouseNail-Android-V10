@@ -133,6 +133,8 @@ class MainActivity : ComponentActivity() {
     private var dayConfirmedEpoch = -1L
     private var dayConfirmedAt = -1L
     private var dayConfirmedTicket: HNNativeSession.Ticket? = null
+    private var dayEventVersionR102: R102LiveVersion? = null
+    private var eventRevisionR102 by mutableLongStateOf(0L)
     private var dayFresh by mutableStateOf(false)
     private fun validatedCalendarNetwork():android.net.Network? {
         val manager=getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return null
@@ -143,7 +145,7 @@ class MainActivity : ComponentActivity() {
         HNNativeSession.isCurrent(dayConfirmedTicket) &&
         R96ReadFreshness.current(calendarNetwork!=null&&validatedCalendarNetwork()==calendarNetwork,
             dayConfirmedEpoch,calendarConnectionEpoch,dayConfirmedAt,android.os.SystemClock.elapsedRealtime(),90_000L,dayReadError)
-    private fun invalidateDayAuthority(){dayConfirmedAt=-1L;dayConfirmedTicket=null;dayFresh=false}
+    private fun invalidateDayAuthority(){dayConfirmedAt=-1L;dayConfirmedTicket=null;dayEventVersionR102=null;dayFresh=false}
     private fun currentBooking(b:JSONObject):Boolean = dayCurrent() && b.optString("date")==selectedDay.format(dayFmt) &&
         bookings.any{it.optString("id")==b.optString("id")&&it.toString()==b.toString()}
     private fun openVerifiedBooking(b:JSONObject) {
@@ -330,23 +332,45 @@ class MainActivity : ComponentActivity() {
         }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                while (true) {
-                    if (authenticated && BookingAlerts.enabled(this@MainActivity)) {
-                        withContext(Dispatchers.IO) {
-                            try { BookingAlerts.checkNow(this@MainActivity) }
-                            catch (_: Exception) { /* Retry on the next scan. */ }
+                val live = R102ManagerLive()
+                var pending = true
+                var nextCalendar = 0L
+                var nextNotices = 0L
+                var nextWidget = 0L
+                try {
+                    while (true) {
+                        val eligible = authenticated && deviceUnlocked && validatedCalendarNetwork() != null
+                        val ticket = if (eligible) runCatching { HNNativeSession.current() }.getOrNull() else null
+                        live.tick(ticket)
+                        val hint = live.consumeHint()
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (hint) {
+                            pending = true
+                            eventRevisionR102++
+                            R97SharedInboxReader.signal()
                         }
-                    }
-                    // Refresh the visible day for every authenticated account, regardless of widgets.
-                    if (authenticated && deviceUnlocked) {
-                        reloadDay(background = true)
-                        if (!staffAccount && selectedDay != LocalDate.now(zone) &&
-                            HouseNailTodayWidget.installed(this@MainActivity)) {
+                        if (ticket != null && (pending || now >= nextCalendar) &&
+                            !dayRequestActive && !actionLoading) {
+                            pending = false
+                            nextCalendar = now + 60_000L
+                            reloadDay(background = true)
+                        }
+                        if (ticket != null && (hint || now >= nextNotices) &&
+                            BookingAlerts.enabled(this@MainActivity)) {
+                            nextNotices = now + 120_000L
+                            withContext(Dispatchers.IO) {
+                                try { BookingAlerts.checkNow(this@MainActivity) }
+                                catch (_: Exception) { /* No immediate retry on a failed version check. */ }
+                            }
+                        }
+                        if (ticket != null && (hint || now >= nextWidget) && !staffAccount &&
+                            selectedDay != LocalDate.now(zone) && HouseNailTodayWidget.installed(this@MainActivity)) {
+                            nextWidget = now + 300_000L
                             refreshWidgetToday()
                         }
+                        delay(1000L) // Local clock; D1 requests are separately gated.
                     }
-                    delay(45_000L)
-                }
+                } finally { live.close() }
             }
         }
     }
@@ -434,19 +458,28 @@ class MainActivity : ComponentActivity() {
             if(!background)toast("Mất kết nối. Dữ liệu đã xác minh chỉ để xem.")
             return
         }
+        val priorVersionR102 = dayEventVersionR102
+        val priorRowsR102 = bookings
+        val mayReuseR102 = background && priorVersionR102 != null && lastSync != null &&
+            !dayReadError && dayConfirmedEpoch == epoch && HNNativeSession.isCurrent(dayConfirmedTicket)
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 check(HNNativeSession.isCurrent(startingTicket))
                 val identity=api.verifiedSessionScope()
                 check(HNNativeSession.isCurrent(startingTicket))
-                val arr = R93SmartReads.calendar(api,day,day)
-                val list = validatedDayRows(day, arr)
+                fun version(): R102LiveVersion? = try { R102LiveVersion.read(api, startingTicket, identity) }
+                    catch (e: java.io.IOException) { if (background) throw e else null }
+                val beforeR102 = version()
+                val reuseR102 = mayReuseR102 && beforeR102 != null && priorVersionR102 == beforeR102
+                val list = if (reuseR102) priorRowsR102 else validatedDayRows(day, R93SmartReads.calendar(api,day,day))
+                val afterR102 = if (reuseR102) beforeR102 else try { version() } catch (_: java.io.IOException) { null }
                 check(HNNativeSession.isCurrent(startingTicket)&&api.verifiedSessionScope()==identity&&HNNativeSession.isCurrent(startingTicket))
                 withContext(Dispatchers.Main) {
                     if (!HNCalendarReadPolicy.accepts(day, selectedDay.format(dayFmt), generation, bookingLoadGeneration, authenticated)||
                         session!=r93Session||epoch!=calendarConnectionEpoch||network!=validatedCalendarNetwork()||!HNNativeSession.isCurrent(startingTicket)) return@withContext
                     if(bookings.map{it.toString()}!=list.map{it.toString()})bookings=list
                     dayReadError = false
+                    dayEventVersionR102 = beforeR102?.takeIf { it == afterR102 }
                     dayConfirmedTicket=startingTicket;dayConfirmedAt=android.os.SystemClock.elapsedRealtime();dayConfirmedEpoch=epoch;dayFresh=dayCurrent()
                     if (!staffAccount) HouseNailTodayWidget.save(this@MainActivity, day, list)
                     val openID = selectedBooking?.optString("id")
@@ -2285,11 +2318,14 @@ class MainActivity : ComponentActivity() {
         var cardFilter by rememberSaveable { mutableStateOf("Tất cả") }
         var creatingCard by rememberSaveable { mutableStateOf(false) }
         LaunchedEffect(Unit) { if (members.isEmpty() && !memberLoading) loadMembers() }
-        LaunchedEffect(creatingCard) {
+        LaunchedEffect(creatingCard,eventRevisionR102) {
             if (!creatingCard) {
                 lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    if (eventRevisionR102 > 0L && authenticated && deviceUnlocked && !memberLoading && !loading && selectedMember == null) {
+                        loadMembers(silent = true)
+                    }
                     while (true) {
-                        delay(60_000L)
+                        delay(120_000L)
                         if (authenticated && deviceUnlocked && !memberLoading && !loading && selectedMember == null) {
                             loadMembers(silent = true)
                         }
@@ -3310,9 +3346,10 @@ class MainActivity : ComponentActivity() {
     private fun Reports(p: Palette) {
         val range = Manager128Policy.range(reportPeriod, reportAnchor, reportCustom)
         LaunchedEffect(range,reportRefresh,calendarConnectionEpoch) { loadReport(range) }
-        LaunchedEffect(range,r93Session){
+        LaunchedEffect(range,r93Session,eventRevisionR102){
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED){
-                while(true){delay(45_000L);loadReport(range,force=false)}
+                if (eventRevisionR102 > 0L) loadReport(range,force=false)
+                while(true){delay(60_000L);loadReport(range,force=false)}
             }
         }
         val categories = listOf("Tổng lịch", "Hoàn thành", "Đã hủy", "Không đến", "Chưa hoàn thành", "Khách duy nhất")
@@ -4769,7 +4806,7 @@ class MainActivity : ComponentActivity() {
                     }
                     LabelLine(p,"Quyền Android",if (BookingAlerts.canNotify(this@MainActivity))
                         "Đã cho phép" else "Chưa cho phép")
-                    Text("Khi ứng dụng mở: kiểm tra khoảng 45 giây/lần. Khi đóng: Android kiểm tra nền định kỳ từ 15 phút, có thể trễ tùy tiết kiệm pin.",
+                    Text("Khi ứng dụng mở: nhận tín hiệu thay đổi và kiểm tra dự phòng. Khi đóng: Android kiểm tra nền định kỳ từ 15 phút, có thể trễ tùy tiết kiệm pin.",
                         fontSize=12.sp,color=p.secondary)
                     Spacer(Modifier.height(10.dp))
                     OutlinedButton(onClick={
