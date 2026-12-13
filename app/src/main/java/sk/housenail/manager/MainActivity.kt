@@ -137,6 +137,7 @@ class MainActivity : ComponentActivity() {
     private var screen by mutableStateOf("main")
     private var printedCodeToBind by mutableStateOf<String?>(null)
     private var printedDigitalScan by mutableStateOf<String?>(null)
+    private var memberPaperScan by mutableStateOf<Pair<String,String>?>(null)
     private var smartPaper by mutableStateOf<String?>(null)
     private var smartProof by mutableStateOf<String?>(null)
     private var qrPurpose = "member"
@@ -552,7 +553,7 @@ class MainActivity : ComponentActivity() {
         editorPhone = ""
         editorEmail = ""
         editorNote = ""
-        printedCodeToBind = null; printedDigitalScan=null
+        printedCodeToBind = null; printedDigitalScan=null;memberPaperScan=null
         smartPaper = null
         smartProof = null
         qrPurpose = "member"
@@ -711,11 +712,17 @@ class MainActivity : ComponentActivity() {
     private fun qrCurrent(request: QrRequest): Boolean =
         authenticated && r93Session == request.session && screen == request.route &&
             tab == request.tabIndex && (request.purpose != "proof" || smartPaper == request.paper) &&
-            (request.purpose != "assignment-digital" || printedCodeToBind==request.paper)
+            (request.purpose != "assignment-digital" || printedCodeToBind==request.paper) &&
+            (request.purpose != "member-paper" || (selectedMember!=null&&selectedMember==request.paper))
 
     private fun acceptQrResult(raw: String, request: QrRequest) {
         if (!qrCurrent(request)) return
         when (request.purpose) {
+            "member-paper" -> {
+                val lookup=selectedMember?:return
+                val code=memberIdentifier(raw)?.let(Manager128Policy::paperCode)
+                if(code==null)toast("Hãy quét mã QR thẻ giấy HouseNail.")else memberPaperScan=lookup to code
+            }
             "assignment-paper" -> {
                 if(screen!="printed-cards"||staffAccount)return
                 val paper=memberIdentifier(raw)?.let(Manager128Policy::paperCode)
@@ -750,7 +757,7 @@ class MainActivity : ComponentActivity() {
     }
     private fun startQrPhoto(purpose: String = "member") {
         if (!authenticated || !deviceUnlocked) return
-        qrRequest = QrRequest(r93Session, purpose, if(purpose=="assignment-digital")printedCodeToBind else smartPaper, screen, tab)
+        qrRequest = QrRequest(r93Session, purpose, when(purpose){"assignment-digital"->printedCodeToBind;"member-paper"->selectedMember;else->smartPaper}, screen, tab)
         try {
             startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).apply {
                 type = "image/*"
@@ -764,7 +771,7 @@ class MainActivity : ComponentActivity() {
     private fun startQr(purpose: String = "member") {
         if (!authenticated || !deviceUnlocked) return
         qrPurpose = purpose
-        qrRequest = QrRequest(r93Session, purpose, if(purpose=="assignment-digital")printedCodeToBind else smartPaper, screen, tab)
+        qrRequest = QrRequest(r93Session, purpose, when(purpose){"assignment-digital"->printedCodeToBind;"member-paper"->selectedMember;else->smartPaper}, screen, tab)
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.CAMERA), 4102)
             return
@@ -2402,6 +2409,7 @@ class MainActivity : ComponentActivity() {
         var confirmDelete by remember(phone) { mutableStateOf<JSONObject?>(null) }
         var deleteReason by remember(phone) { mutableStateOf("") }
         var confirmLock by remember(phone) { mutableStateOf(false) }
+        var showPaperManagement by remember(phone,r93Session){mutableStateOf(false)}
         var confirmDuplicate by remember(phone) { mutableStateOf<JSONObject?>(null) }
         var bookingChoices by remember(phone) { mutableStateOf<List<JSONObject>>(emptyList()) }
         var unassignedPrinted by remember(phone) { mutableStateOf(false) }
@@ -2579,6 +2587,12 @@ class MainActivity : ComponentActivity() {
             }
             card?.let { c ->
                 item { VIPMemberCard(p, c) }
+                item {
+                    OutlinedButton(onClick={memberPaperScan=null;showPaperManagement=true},enabled=fresh&&!busy&&!actionLoading&&!visitRecovery&&
+                        R93PaperPolicy.validIdentity(c.optString("cardId"))&&R93PaperPolicy.validIdentity(c.optString("createdAt")),modifier=Modifier.fillMaxWidth()){
+                        Icon(Icons.Default.CreditCard,null);Spacer(Modifier.width(6.dp));Text("Quản lý thẻ giấy")
+                    }
+                }
                 if (memberReviewMessages(c).isNotEmpty()) item {
                     VIPPanel(p) {
                         Text("Cần kiểm tra thông tin thẻ", fontWeight = FontWeight.SemiBold, color = p.ink)
@@ -2679,6 +2693,12 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        if(showPaperManagement)card?.let{c->
+            R93PaperManagement(api,p,r93Session,lifecycle,c.optString("cardId"),c.optString("createdAt"),c.optString("name"),staffAccount,
+                memberPaperScan?.takeIf{it.first==phone}?.second,::memberIdentifier,
+                {memberPaperScan=null;startQr("member-paper")},{memberPaperScan=null;startQrPhoto("member-paper")},
+                {memberPaperScan=null},{memberRefresh++;loadMembers()},{showPaperManagement=false;memberPaperScan=null},::openLogin)
+        }
         if(confirmReward) AlertDialog(onDismissRequest={confirmReward=false},
             title={Text("Ưu đãi 10 €")},
             text={Text("Bạn đã thực sự áp dụng giảm giá cho khách chưa?")},

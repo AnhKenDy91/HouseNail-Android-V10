@@ -7,6 +7,13 @@ internal object R93PaperPolicy {
         val registrationSupported:Boolean,val cardId:String?,val createdAt:String?,val name:String?,
         val cycle:Int?,val total:Int?)
     data class Digital(val cardId:String,val createdAt:String,val name:String,val cycle:Int,val total:Int)
+    data class LinkState(val cardId:String,val createdAt:String,val locked:Boolean,val active:String?,val retiredCount:Int)
+    fun canAttach(s:LinkState,code:String)=!s.locked&&s.active==null&&Manager128Policy.paperCode(code)==code
+    fun canRevoke(s:LinkState,owner:Boolean,reason:String)=owner&&s.active!=null&&Manager128Policy.paperCode(s.active)==s.active&&reason.trim().isNotEmpty()&&reason.trim().length<=500
+    fun transition(before:LinkState,after:LinkState,code:String,revoke:Boolean):Boolean=
+        after.cardId==before.cardId&&after.createdAt==before.createdAt&&after.locked==before.locked&&
+            (if(revoke)before.active==code&&after.active==null&&after.retiredCount>before.retiredCount
+             else before.active==null&&!after.locked&&after.active==code&&after.retiredCount==before.retiredCount)
     fun validIdentity(s:String?)=s!=null&&s.isNotBlank()&&s!="null"
     fun validName(s:String)=s.trim().let{it.codePointCount(0,it.length) in 2..80}
     fun unused(stock:Stock?,code:String)=stock!=null&&stock.code==code&&stock.state=="unused"&&Manager128Policy.paperCode(code)==code

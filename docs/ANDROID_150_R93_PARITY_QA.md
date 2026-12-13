@@ -72,10 +72,13 @@ The IPA is not converted into an APK. Android remains native Kotlin/Compose, usi
 
 - CI run 49075089210 found a ContextCastToActivity lint error in password-screen screenshot protection. Replaced the cast with an explicit Activity window parameter, without disabling lint. Rebuild required.
 
+## Member paper credential lifecycle
+- Native member details expose independent paper-card management. Both roles can attach unused stock to a verified member issuance; revocation is owner-only and requires a reason. Reads and receipt validation use the iOS adminPrintedStatus/Attach/Revoke contract. No automatic retry of uncertain changes. The electronic card and loyalty balance are not modified by these operations. Added lifecycle policy tests; camera/photo and staging verification remain required.
+
 ## Release blockers / remaining parity work
 - Offline history/detail coverage, offline grant/UI lifecycle and durable SmartSync/report storage real-device verification. Native encrypted conditional cache and storage controls now implemented; still require device verification.
 - Other mutation reconciliation, manual-visit journal/receipt staging verification, permission refresh, assignment/actual attendance real-device and staging verification, all booking mutation/error paths.
-- Member detail/card visual and workflow parity (assignment/linking implemented, remaining lifecycle, printer settings and staging verification), photo/camera device verification, scanner variants in paper-link flow, and exact member/QR visual and interaction parity.
+- Member detail/card visual and workflow parity (assignment/linking and separate paper lifecycle implemented; printer settings and staging verification remain), photo/camera device verification, scanner variants in paper-link flow, and exact member/QR visual and interaction parity.
 - Server notification inbox and FCM routing/suppression (local fallback implemented), Smart Marketing staging and exact UI verification, settings pages and every iOS destination; full staff and owner report layouts, charts/export/reconciliation.
 - Side-by-side screenshots, accessibility/typography/theme comparison and native device functional regression for both roles. OS-native permission dialogs and system chrome may differ.
 - Shared backend R93 availability and verified staging test data; never treat an unavailable endpoint as a zero statistic.
