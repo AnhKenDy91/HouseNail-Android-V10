@@ -1,0 +1,26 @@
+# Android Manager 150 R93 — parity QA, not release
+
+Reference iOS: AnhKenDy1991/HouseNailManager-V3 `integration/ios-report-smart` at `ec2d0bbe21b489f648b8a97aa898239fc0e54ecc` (21.10.150 R93).
+Android base: AnhKenDy91/HouseNail-Android-V10 `integration/android-r38` at `6b98a188d225a162df0c6fb1964e7c3bdf37460f` (21.10.128).
+The IPA is not converted into an APK. Android remains native Kotlin/Compose, using the existing Android application ID and its authorized shared backend contract. The iOS source is the reference.
+
+## Current implementation (requires compile and device verification)
+- Owner/staff dashboard: date/sync, daily metrics, remaining appointments, three shortcuts; role-specific five-tab navigation and staff settings route.
+- Owner overview: R93 date periods, comparison, visit/source/customer drilldowns, app usage. Read-only report bundle reader validates range, IDs, accounting and assignment aggregates. No guessed source or customer count.
+- Staff work report: authorized booking reads only; no owner-only report API.
+- Weekly availability: validated service and group config, server slots, expiry, fresh editor recheck of time and duration.
+- Calendar classification and attendance semantics from iOS.
+- Existing Android booking, member, paper-card, OTP, notifications and settings implementation is retained, except the explicitly ported dashboard, navigation and report flows. This is not a claim that the older implementation is already equivalent.
+- QR image selection and local decoding, with input size limits, rejection of multiple distinct codes and session/route checks; camera and photo paths require real-device tests.
+- Policy unit tests and debug lint/build workflow.
+
+## Release blockers / remaining parity work
+- Encrypted durable cache, delta/change-token sync, cache status/clear controls, iOS offline access grants and lifecycle/session invalidation equivalence.
+- Durable write journal/idempotency/reconciliation, permission refresh, staff assignments and actual people editing parity, all booking mutation/error paths.
+- Member detail/card visual and workflow parity (including account-linking and paper-card lifecycle), embedded live scanner, photo/camera device verification, torch and phone input parity.
+- Notification inbox and FCM routing/suppression, owner Smart Marketing, settings pages and every iOS destination; full staff and owner report layouts, charts/export/reconciliation.
+- Side-by-side screenshots, accessibility/typography/theme comparison and native device functional regression for both roles. OS-native permission dialogs and system chrome may differ.
+- Shared backend R93 availability and verified staging test data; never treat an unavailable endpoint as a zero statistic.
+- Successful Android lint, unit tests and build, then release signature continuity and versionCode verification against actual distributed Android app.
+
+Debug artifacts are QA only. Release variants are disabled on this QA branch. Do not merge this branch into a production/release branch, publish to Google Play, or replace a customer's installed app before these gates pass. No production backend changes are part of this port.

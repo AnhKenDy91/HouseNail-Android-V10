@@ -75,6 +75,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Duration
 import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -83,6 +84,8 @@ import java.util.UUID
 
 class MainActivity : ComponentActivity() {
     private val api = ApiClient()
+    private val r93ReportReader = R93ReportReader(api)
+    private var r93Session by mutableStateOf(UUID.randomUUID().toString())
     private val zone = ZoneId.of("Europe/Bratislava")
     private val dayFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.US)
 
@@ -130,6 +133,8 @@ class MainActivity : ComponentActivity() {
     private var smartPaper by mutableStateOf<String?>(null)
     private var smartProof by mutableStateOf<String?>(null)
     private var qrPurpose = "member"
+    private data class QrRequest(val session: String, val purpose: String, val paper: String?, val route: String, val tabIndex: Int)
+    private var qrRequest: QrRequest? = null
 
     private fun openSmartLink(paper: String? = null) {
         if (!authenticated || !deviceUnlocked) return
@@ -284,6 +289,7 @@ class MainActivity : ComponentActivity() {
             try {
                 val role = api.verifyOwnerSession()
                 withContext(Dispatchers.Main) {
+                    r93Session = UUID.randomUUID().toString()
                     staffAccount = role == "staff"
                     if (staffAccount) HouseNailTodayWidget.clear(this@MainActivity)
                     authenticated = true
@@ -496,6 +502,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openLogin() {
+        r93Session = UUID.randomUUID().toString()
         authenticated = false
         editorRequestGeneration++
         editorOpen = false
@@ -512,6 +519,7 @@ class MainActivity : ComponentActivity() {
         smartPaper = null
         smartProof = null
         qrPurpose = "member"
+        qrRequest = null
         reportSelected = null
         insightSelected = null
         dayLoading = false
@@ -626,37 +634,32 @@ class MainActivity : ComponentActivity() {
             } else pendingDeviceUnlock = null
             return
         }
-        val scan = IntentIntegrator.parseActivityResult(requestCode, resultCode, data)
-        if (scan != null) {
-            val purpose = qrPurpose
-            qrPurpose = "member"
-            scan.contents?.let { raw ->
-                // The camera is a separate Activity; accept the scan into memory and show it only after unlocking.
-                if (!authenticated) return
-                when (purpose) {
-                    "paper" -> {
-                        if (screen != "smart-printed-link") return
-                        smartProof = null
-                        val paper = memberIdentifier(raw)?.let(Manager128Policy::paperCode)
-                        if (paper == null) toast("Hãy quét mã QR trên thẻ giấy HouseNail.")
-                        else smartPaper = paper
-                    }
-                    "proof" -> {
-                        if (screen != "smart-printed-link" || smartPaper == null) return
-                        val proof = Manager128Policy.linkProof(raw)
-                        if (proof == null) toast("Khách cần mở mã Liên kết thẻ giấy trong app.")
-                        else smartProof = proof
-                    }
-                    else -> {
-                        val phone = memberIdentifier(raw)
-                        if (phone == null) toast("Mã QR không hợp lệ.")
-                        else {
-                            selectedMember = phone
-                            tab = 3
-                        }
-                    }
+        if (requestCode == 4105) {
+            val request = qrRequest ?: return
+            val uri = data?.data
+            if (resultCode != Activity.RESULT_OK || uri == null || !qrCurrent(request)) {
+                if (qrRequest === request) qrRequest = null
+                return
+            }
+            lifecycleScope.launch {
+                try {
+                    val raw = withContext(Dispatchers.IO) { R93QrPhotoReader.read(contentResolver, uri) }
+                    if (qrRequest === request && qrCurrent(request)) acceptQrResult(raw, request)
+                } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (_: Exception) {
+                    if (qrRequest === request && qrCurrent(request)) toast("Không đọc được một mã QR duy nhất trong ảnh. Hãy chọn ảnh rõ hơn.")
+                } finally {
+                    if (qrRequest === request) qrRequest = null
                 }
             }
+            return
+        }
+        val scan = IntentIntegrator.parseActivityResult(requestCode, resultCode, data)
+        if (scan != null) {
+            val request = qrRequest
+            qrRequest = null
+            qrPurpose = "member"
+            if (request != null && qrCurrent(request)) scan.contents?.let { acceptQrResult(it, request) }
             return
         }
         super.onActivityResult(requestCode, resultCode, data)
@@ -666,9 +669,48 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun qrCurrent(request: QrRequest): Boolean =
+        authenticated && r93Session == request.session && screen == request.route &&
+            tab == request.tabIndex && (request.purpose != "proof" || smartPaper == request.paper)
+
+    private fun acceptQrResult(raw: String, request: QrRequest) {
+        if (!qrCurrent(request)) return
+        when (request.purpose) {
+            "paper" -> {
+                if (screen != "smart-printed-link") return
+                smartProof = null
+                val paper = memberIdentifier(raw)?.let(Manager128Policy::paperCode)
+                if (paper == null) toast("Hãy quét mã QR trên thẻ giấy HouseNail.") else smartPaper = paper
+            }
+            "proof" -> {
+                if (screen != "smart-printed-link" || smartPaper == null) return
+                val proof = Manager128Policy.linkProof(raw)
+                if (proof == null) toast("Khách cần mở mã Liên kết thẻ giấy trong app.") else smartProof = proof
+            }
+            else -> {
+                val phone = memberIdentifier(raw)
+                if (phone == null) toast("Mã QR không hợp lệ.")
+                else { selectedMember = phone; tab = 3 }
+            }
+        }
+    }
+    private fun startQrPhoto(purpose: String = "member") {
+        if (!authenticated || !deviceUnlocked) return
+        qrRequest = QrRequest(r93Session, purpose, smartPaper, screen, tab)
+        try {
+            startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).apply {
+                type = "image/*"
+                addCategory(Intent.CATEGORY_OPENABLE)
+            }, 4105)
+        } catch (_: Exception) {
+            qrRequest = null
+            toast("Không mở được thư viện ảnh.")
+        }
+    }
     private fun startQr(purpose: String = "member") {
         if (!authenticated || !deviceUnlocked) return
         qrPurpose = purpose
+        qrRequest = QrRequest(r93Session, purpose, smartPaper, screen, tab)
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.CAMERA), 4102)
             return
@@ -688,8 +730,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, results: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, results)
-        if (requestCode == 4102 && results.firstOrNull() == PackageManager.PERMISSION_GRANTED) startQr(qrPurpose)
-        else if (requestCode == 4102) qrPurpose = "member"
+        if (requestCode == 4102) {
+            val request = qrRequest
+            if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED && request != null && qrCurrent(request)) startQr(request.purpose)
+            else { qrPurpose = "member"; qrRequest = null }
+        }
         if (requestCode == BookingAlerts.PERMISSION_CODE &&
             results.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
             toast("Đã bật thông báo lịch hẹn mới.")
@@ -741,6 +786,8 @@ class MainActivity : ComponentActivity() {
                                     api, smartPaper, smartProof,
                                     { smartProof = null; startQr("paper") },
                                     { smartProof = null; startQr("proof") },
+                                    { smartProof = null; startQrPhoto("paper") },
+                                    { smartProof = null; startQrPhoto("proof") },
                                     { smartProof = null },
                                     { id ->
                                         smartPaper = null; smartProof = null
@@ -772,20 +819,21 @@ class MainActivity : ComponentActivity() {
                                 screen == "services" -> ServiceVisibilityScreen(p)
                                 screen == "waitlist" -> WaitlistScreen(p)
                                 screen == "history" -> BookingHistory(p)
+                                screen == "availability" -> R93AvailabilityScreen(api, p, lifecycle, selectedDay, r93Session, { screen = "main" }, ::openAvailabilityBooking, ::openLogin)
+                                staffAccount && screen == "staff-directory" -> StaffDirectory(p)
+                                staffAccount && screen == "staff-account" -> R93StaffAccount(p)
                                 !staffAccount && screen == "reports" -> Reports(p)
                                 !staffAccount && screen == "insights" -> Insights(p)
                                 screen == "diagnostics" -> Diagnostics(p)
                                 screen == "sync" -> SyncCenter(p)
-                                tab == 0 -> tabState.SaveableStateProvider(0) {
-                                    if (staffAccount) StaffHome(p) else Dashboard(p)
-                                }
+                                tab == 0 -> tabState.SaveableStateProvider(0) { Dashboard(p) }
                                 tab == 1 -> tabState.SaveableStateProvider(1) { Appointments(p) }
-                                tab == 2 -> tabState.SaveableStateProvider(2) {
-                                    if (staffAccount) StaffDirectory(p) else QuickScan(p)
-                                }
+                                tab == 2 -> tabState.SaveableStateProvider(2) { QuickScan(p) }
                                 tab == 3 -> tabState.SaveableStateProvider(3) { Customers(p) }
                                 else -> tabState.SaveableStateProvider(4) {
-                                    if (staffAccount) QuickScan(p) else MoreScreen(p)
+                                    if (staffAccount) R93StaffWorkReport(api, p, lifecycle, r93Session,
+                                        { screen = "staff-directory" }, ::openLogin)
+                                    else MoreScreen(p)
                                 }
                             }
                             if (loading) {
@@ -831,11 +879,14 @@ class MainActivity : ComponentActivity() {
             screen == "booking-capacity" -> "Sức chứa & đặt lịch nhóm"
             screen == "services" -> "Dịch vụ nhận lịch"
             screen == "waitlist" -> "Danh sách chờ"
-            tab == 0 -> if (staffAccount) "Tổng quan" else "Trang chủ"
+            screen == "availability" -> "Giờ trống"
+            screen == "staff-directory" -> "Tra cứu khách theo lịch"
+            screen == "staff-account" -> "Cài đặt cá nhân"
+            tab == 0 -> "Trang chủ"
             tab == 1 -> "Lịch hẹn"
-            tab == 2 -> if (staffAccount) "Khách hàng" else "Quét QR"
-            tab == 3 -> if (staffAccount) "Thẻ khách" else "Khách hàng"
-            else -> if (staffAccount) "Quét QR" else "Cài đặt"
+            tab == 2 -> "Quét QR"
+            tab == 3 -> "Khách hàng"
+            else -> if (staffAccount) "Báo cáo công việc" else "Cài đặt"
         }
         val online by produceState(initialValue = false) {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
@@ -850,8 +901,10 @@ class MainActivity : ComponentActivity() {
             Row(Modifier.fillMaxWidth().padding(start = 17.dp, end = 17.dp, top = 9.dp, bottom = 11.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Box(Modifier.size(46.dp).clip(RoundedCornerShape(15.dp)).background(p.accent)
-                    .clickable(enabled = detail) {
-                        when {
+                    .clickable {
+                        if (!detail) {
+                            if (staffAccount) screen = "staff-account" else tab = 4
+                        } else when {
                             selectedBooking != null -> selectedBooking = null
                             selectedMember != null -> selectedMember = null
                             reportSelected != null -> reportSelected = null
@@ -868,8 +921,8 @@ class MainActivity : ComponentActivity() {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(if (staffAccount) "HOUSE NAIL · NHÂN VIÊN" else "HOUSE NAIL · MANAGER",
                         fontSize = 10.sp, letterSpacing = 1.8.sp, color = p.accent, fontWeight = FontWeight.Bold, maxLines = 1)
-                    Text(title, fontSize = 26.sp, fontFamily = FontFamily.Serif, fontWeight = FontWeight.SemiBold,
-                        color = p.ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(title, fontSize = 22.sp, fontWeight = FontWeight.SemiBold,
+                        color = p.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Row(Modifier.clip(CircleShape).background(p.accent.copy(alpha = .10f))
                     .clickable { if (tab == 3) loadMembers() else reloadDay() }
@@ -885,9 +938,9 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun V10TabBar(p: Palette) {
-        val labels = if (staffAccount) listOf("Tổng quan", "Lịch hẹn", "Khách hàng", "Thẻ khách", "Quét QR")
+        val labels = if (staffAccount) listOf("Trang chủ", "Lịch", "Quét QR", "Khách", "Báo cáo")
             else listOf("Trang chủ", "Lịch", "Quét QR", "Khách", "Cài đặt")
-        val icons = if (staffAccount) listOf(Icons.Default.GridView, Icons.Default.CalendarMonth, Icons.Default.Groups, Icons.Default.CreditCard, Icons.Default.QrCodeScanner)
+        val icons = if (staffAccount) listOf(Icons.Default.Home, Icons.Default.CalendarMonth, Icons.Default.QrCodeScanner, Icons.Default.Groups, Icons.Default.BarChart)
             else listOf(Icons.Default.Home, Icons.Default.CalendarMonth, Icons.Default.QrCodeScanner, Icons.Default.Groups, Icons.Default.Settings)
         Surface(color = p.surface, shadowElevation = 6.dp) {
             Row(
@@ -928,138 +981,136 @@ class MainActivity : ComponentActivity() {
         @Composable
     private fun Dashboard(p: Palette) {
         val active = bookings.filter { !it.cancelled() }
-        val waiting = active.filter { matchesCalendarFilter(it, "Cần phục vụ") }
         val completed = active.count { matchesCalendarFilter(it, "Hoàn thành") }
-        val noShows = active.count { it.noShow() }
-        val upcoming = waiting.filter {
-            selectedDay != LocalDate.now(zone) || runCatching { LocalTime.parse(it.optString("endTime")) > LocalTime.now(zone) }.getOrDefault(false)
-        }.sortedWith(compareBy<JSONObject> { it.optString("time") }.thenBy { displayName(it) }).take(4)
-        val phone = active.count { it.optString("bookingSource") == "phone" }
-        val web = active.count { it.optString("bookingSource").lowercase() in listOf("online", "web", "website") }
-        val app = active.count { it.optString("bookingSource").lowercase() in listOf("app", "ios", "android", "customer_app") }
-        val staff = active.count { it.optString("bookingSource").lowercase() in listOf("admin", "staff") }
-        val unknown = active.size - phone - web - app - staff
-        var now by remember { mutableStateOf(java.time.LocalDateTime.now(zone)) }
-        LaunchedEffect(Unit) { while (true) { now = java.time.LocalDateTime.now(zone); delay(60_000L) } }
-        val overdue = selectedDay == now.toLocalDate() && waiting.any { booking ->
-            Manager128Policy.bookingEnd(booking.optString("date"), booking.optString("endTime"))?.let { it <= now } == true
+        val remaining = bookings.filter { matchesCalendarFilter(it, "Lịch còn lại") }
+            .sortedWith(compareBy<JSONObject>{it.optString("time")}.thenBy{it.optString("id")})
+        val noShows = active.count { matchesCalendarFilter(it, "Không đến") }
+        val cancelled = bookings.count { it.cancelled() }
+        var now by remember { mutableStateOf(LocalDateTime.now(zone)) }
+        LaunchedEffect(Unit) { while(true) { now=LocalDateTime.now(zone); delay(30_000L) } }
+        fun openFilter(filter:String) {
+            bookingFilter=filter; bookingSearch=""; selectedBooking=null; selectedMember=null
+            screen="main"; tab=1
         }
-
-        LazyColumn(
-            contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 10.dp, bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(22.dp)
-        ) {
-            item { VIPHero(p) }
-            item { VIPPanel(p) { DaySelector(p); Spacer(Modifier.height(10.dp)); HorizontalDivider(color = p.border); Spacer(Modifier.height(10.dp)); SyncBanner(p) } }
+        val overdue=active.count{ R93ParityPolicy.matches(bookingCategory(it),"Quá giờ",it.optString("date"),it.optString("time"),it.optString("endTime"),now)}
+        val soon=active.filter{R93ParityPolicy.matches(bookingCategory(it),"Sắp đến",it.optString("date"),it.optString("time"),it.optString("endTime"),now)}.sumOf{it.optInt("guestCount",1).coerceAtLeast(1)}
+        val arrived=active.count{bookingCategory(it)=="Đã đến"}
+        val review=active.count{bookingCategory(it)=="Cần kiểm tra"}
+        LazyColumn(contentPadding=PaddingValues(start=14.dp,end=14.dp,top=6.dp,bottom=28.dp),
+            verticalArrangement=Arrangement.spacedBy(15.dp)) {
             item {
-                VIPPanel(p) {
-                    SectionTitle(p, "Trợ lý thông minh")
-                    when {
-                        dayReadError || lastSync == null -> Text("Chưa xác minh được lịch. Hãy đồng bộ lại.", color = p.secondary)
-                        dayLoading -> Text("Đang kiểm tra dữ liệu lịch hẹn", color = p.secondary)
-                        overdue -> TextButton(onClick = { bookingFilter = "Cần phục vụ"; tab = 1; screen = "main" }) {
-                            Text("Có lịch quá giờ chưa hoàn thành", color = MaterialTheme.colorScheme.error)
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(19.dp)).background(p.surface)
+                    .border(.8.dp,p.ink.copy(alpha=.08f),RoundedCornerShape(19.dp)).padding(horizontal=12.dp,vertical=8.dp),
+                    verticalArrangement=Arrangement.spacedBy(7.dp)) {
+                    DaySelector(p); SyncBanner(p)
+                }
+            }
+            if(dayReadError) item { Text("Chưa xác minh được lịch. Hãy đồng bộ lại.",fontSize=12.sp,color=Color(0xFFD98C28)) }
+            item {
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Brush.linearGradient(
+                    listOf(Color(0xFF0E4230),Color(0xFF266E4F)))).padding(15.dp),
+                    verticalArrangement=Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+                        Column(Modifier.weight(1f).clickable{openFilter("Lịch đã đặt")},verticalArrangement=Arrangement.spacedBy(5.dp)) {
+                            Text("LỊCH TRONG NGÀY",fontSize=10.sp,fontWeight=FontWeight.Bold,letterSpacing=1.7.sp,color=Color.White.copy(alpha=.78f))
+                            Row(verticalAlignment=Alignment.Bottom,horizontalArrangement=Arrangement.spacedBy(5.dp)){
+                                Text(dayCount(bookings.size),fontSize=40.sp,fontWeight=FontWeight.SemiBold,color=Color.White)
+                                Text("lịch đã đặt",fontSize=13.sp,color=Color.White,modifier=Modifier.padding(bottom=6.dp))
+                            }
+                            Text("Tổng số lịch trong ngày",fontSize=10.sp,color=Color.White.copy(alpha=.78f))
                         }
-                        upcoming.isNotEmpty() -> {
-                            val next = upcoming.first()
-                            Text("Lịch cần phục vụ tiếp theo", color = p.secondary, fontSize = 12.sp)
-                            Text(next.optString("date") + " · " + next.optString("time") + "–" + next.optString("endTime"),
-                                color = p.accent, fontWeight = FontWeight.SemiBold)
-                            UpcomingRow(p, next)
+                        val fraction=if(lastSync!=null&&active.isNotEmpty())completed.toFloat()/active.size else 0f
+                        Box(Modifier.size(94.dp).clickable{openFilter("Hoàn thành")},contentAlignment=Alignment.Center){
+                            CircularProgressIndicator(progress={fraction},modifier=Modifier.fillMaxSize(),color=Color(0xFFDECFA3),
+                                trackColor=Color.White.copy(alpha=.20f),strokeWidth=6.dp)
+                            Column(horizontalAlignment=Alignment.CenterHorizontally){
+                                Text(if(lastSync==null||active.isEmpty())"—" else java.text.NumberFormat.getPercentInstance().apply{maximumFractionDigits=1}.format(fraction),
+                                    color=Color.White,fontWeight=FontWeight.SemiBold,fontSize=20.sp)
+                                Text(if(lastSync==null)"—" else "$completed/${active.size} lịch",color=Color.White,fontSize=9.sp)
+                                Text("Hoàn thành",color=Color.White.copy(alpha=.85f),fontSize=9.sp)
+                            }
                         }
-                        else -> Text("Không có lịch sắp tới trong ngày đã chọn", color = p.secondary)
                     }
-                }
-            }
-
-            item {
-                SectionTitle(p, "Hôm nay tại HouseNail", "Chạm vào từng ô để mở đúng danh sách")
-                Spacer(Modifier.height(13.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(11.dp)) {
-                    MetricTile(p, "Lịch chưa hủy", active.size, Icons.Default.CalendarMonth, p.accent, Modifier.weight(1f)) { bookingFilter = "Tất cả"; tab = 1 }
-                    MetricTile(p, "Cần phục vụ", waiting.size, Icons.Default.Schedule, p.accent, Modifier.weight(1f)) { bookingFilter = "Cần phục vụ"; tab = 1 }
-                }
-                Spacer(Modifier.height(11.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(11.dp)) {
-                    MetricTile(p, "Hoàn thành", completed, Icons.Default.Verified, p.accent, Modifier.weight(1f)) { bookingFilter = "Hoàn thành"; tab = 1 }
-                    MetricTile(p, "Không đến", noShows, Icons.Default.PersonOff, Color(0xFFC27661), Modifier.weight(1f)) { bookingFilter = "Không đến"; tab = 1 }
-                }
-            }
-
-            item {
-                SectionTitle(p, "Thao tác nhanh", "Chọn một mục để làm việc ngay")
-                Spacer(Modifier.height(12.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    ActionTile(p, "Lịch mới", Icons.Default.EventAvailable, false, Modifier.weight(1f)) { openBookingEditor() }
-                    ActionTile(p, "Quét thẻ", Icons.Default.QrCodeScanner, false, Modifier.weight(1f)) { startQr() }
-                    ActionTile(p, "Khách hàng", Icons.Default.Groups, false, Modifier.weight(1f)) { tab = 3; loadMembers() }
-                    ActionTile(p, "Báo cáo", Icons.Default.BarChart, false, Modifier.weight(1f)) { screen = "reports" }
-                }
-            }
-
-            item {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.weight(1f)) { SectionTitle(p, "Lịch hẹn sắp tới", "Thông tin thật từ hệ thống") }
-                    TextButton(onClick = { bookingFilter = "Cần phục vụ"; tab = 1 }) { Text("Xem lịch cần phục vụ", fontSize = 12.sp) }
-                }
-                Spacer(Modifier.height(12.dp))
-                VIPPanel(p) {
-                    if (lastSync == null) {
-                        EmptyBlock(p, "Chưa có dữ liệu xác nhận", daySyncText())
-                    } else if (upcoming.isEmpty()) {
-                        EmptyBlock(p, "Không có lịch sắp tới", "Chọn ngày khác hoặc tạo lịch hẹn mới.")
-                    } else {
-                        upcoming.forEachIndexed { index, b ->
-                            UpcomingRow(p, b)
-                            if (index != upcoming.lastIndex) HorizontalDivider(color = p.border)
+                    HorizontalDivider(color=Color.White.copy(alpha=.24f))
+                    Row(horizontalArrangement=Arrangement.spacedBy(7.dp)) {
+                        listOf(Triple("Lịch còn lại",remaining.size,Color(0xFFE0C48A)),
+                            Triple("Không đến",noShows,Color(0xFFFFCCA1)),Triple("Đã hủy",cancelled,Color(0xFFFFB8A3))).forEach{(label,n,tint)->
+                            Column(Modifier.weight(1f).heightIn(min=44.dp).clickable{openFilter(label)},verticalArrangement=Arrangement.spacedBy(4.dp)) {
+                                Text(dayCount(n),fontSize=24.sp,fontWeight=FontWeight.Bold,color=tint)
+                                Text(label,fontSize=11.sp,color=Color.White.copy(alpha=.85f))
+                            }
                         }
                     }
                 }
             }
-
             item {
-                SectionTitle(p, "Tổng quan hoạt động", "Theo ngày đã chọn")
-                Spacer(Modifier.height(12.dp))
-                VIPPanel(p) {
-                    StatLine(p, "Đặt trực tuyến / website", web)
-                    StatLine(p, "Ứng dụng", app)
-                    StatLine(p, "Admin / nhân viên", staff)
-                    StatLine(p, "Nguồn chưa rõ", unknown)
-                    Spacer(Modifier.height(8.dp))
-                    LinearProgressIndicator(progress = { if (active.isEmpty()) 0f else web.toFloat() / active.size }, color = p.accent)
-                    Spacer(Modifier.height(16.dp))
-                    StatLine(p, "Khách gọi điện", phone)
-                    Spacer(Modifier.height(8.dp))
-                    LinearProgressIndicator(progress = { if (active.isEmpty()) 0f else phone.toFloat() / active.size }, color = p.champagne)
-                    Spacer(Modifier.height(16.dp))
-                    HorizontalDivider(color = p.border)
-                    Spacer(Modifier.height(14.dp))
-                    Row {
-                        Text("Thời lượng dịch vụ", color = p.ink)
-                        Spacer(Modifier.weight(1f))
-                        Text(dayCount(active.sumOf { durationMinutes(it) }) + " phút", color = p.ink, fontWeight = FontWeight.SemiBold)
+                Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                    ActionTile(p,"Tạo lịch",Icons.Default.EventAvailable,false,Modifier.weight(1f)){openBookingEditor()}
+                    ActionTile(p,"Giờ trống",Icons.Default.Schedule,false,Modifier.weight(1f)){screen="availability";tab=1}
+                    ActionTile(p,"Báo cáo",Icons.Default.BarChart,false,Modifier.weight(1f)){
+                        if(staffAccount){screen="main";tab=4}else{reportPeriod="Tháng";reportAnchor=selectedDay;reportCustom=null;reportSelected=null;screen="reports"}
                     }
                 }
             }
-
-            item {
-                TextButton(onClick={screen="reports"},modifier=Modifier.fillMaxWidth()){
-                    Icon(Icons.Default.BarChart,null,tint=p.accent)
-                    Spacer(Modifier.width(7.dp))
-                    Text("Xem phân tích và báo cáo",color=p.accent,fontWeight=FontWeight.SemiBold)
+            if(lastSync!=null&&!dayLoading&&!dayReadError&&(overdue+soon+arrived+review>0)) item {
+                SectionTitle(p,"Cần xử lý")
+                VIPPanel(p){
+                    listOf(Triple("$overdue lịch quá giờ","Quá giờ",overdue),Triple("$soon khách sắp đến","Sắp đến",soon),
+                        Triple("$arrived lịch khách đã đến","Đã đến",arrived),Triple("$review lịch cần kiểm tra","Cần kiểm tra",review)).filter{it.third>0}.forEach{(title,filter,_)->
+                        Row(Modifier.fillMaxWidth().clickable{openFilter(filter)}.padding(vertical=9.dp),verticalAlignment=Alignment.CenterVertically){
+                            Icon(Icons.Default.Schedule,null,tint=p.accent,modifier=Modifier.size(20.dp))
+                            Spacer(Modifier.width(10.dp))
+                            Text(title,fontWeight=FontWeight.SemiBold,color=p.ink,modifier=Modifier.weight(1f))
+                            Icon(Icons.Default.ChevronRight,null,tint=p.secondary)
+                        }
+                    }
                 }
             }
             item {
-                Text(
-                    "HOUSE NAIL",
-                    fontSize = 10.sp,
-                    letterSpacing = 3.sp,
-                    color = p.champagne,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp)
-                )
+                Row(verticalAlignment=Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)){SectionTitle(p,"Lịch còn lại",selectedDay.format(DateTimeFormatter.ofPattern("dd/MM/yyyy"))+" · "+dayCount(remaining.size)+" lịch")}
+                    TextButton(onClick={openFilter("Lịch còn lại")}){Text("Xem tất cả",fontSize=12.sp)}
+                }
+                VIPPanel(p){
+                    if(lastSync==null) EmptyBlock(p,"Chưa xác minh được lịch",daySyncText())
+                    else if(remaining.isEmpty()) EmptyBlock(p,"Không còn lịch cần phục vụ","Bạn có thể chọn ngày khác hoặc thêm lịch.")
+                    else remaining.take(4).forEachIndexed{i,b->UpcomingRow(p,b);if(i<minOf(4,remaining.size)-1)HorizontalDivider(color=p.border)}
+                }
             }
+            if(!staffAccount&&authenticated&&!editorOpen) item {
+                R93OwnerOverview(r93ReportReader,p,lifecycle,r93Session,
+                    {period,anchor->reportPeriod=period;reportAnchor=anchor;reportCustom=null;reportSelected=null;screen="reports"},::openLogin)
+            }
+            // Marketing remains a separate parity gate; no inert or unauthorized campaign control is shown.
+            item {Text("HOUSE NAIL",fontSize=10.sp,letterSpacing=2.sp,color=p.secondary,
+                textAlign=TextAlign.Center,modifier=Modifier.fillMaxWidth().padding(top=5.dp))}
         }
+    }
+
+    @Composable
+    private fun R93StaffAccount(p: Palette) {
+        var confirm by remember { mutableStateOf(false) }
+        LazyColumn(contentPadding=PaddingValues(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
+            item {SettingsGroup(p,"Thiết bị"){
+                LabelLine(p,"Phiên bản",BuildConfig.VERSION_NAME)
+                LabelLine(p,"Build",BuildConfig.VERSION_CODE.toString())
+                LabelLine(p,"Đồng bộ",lastSync?:"Chưa có")
+                TextButton(onClick={reloadDay()}){Text("Đồng bộ ngay")}
+            }}
+            item {SettingsGroup(p,"Giao diện"){
+                ThemePreview(p)
+                Row(horizontalArrangement=Arrangement.spacedBy(5.dp)){
+                    listOf("mint","pearl","obsidian").forEach{v->FilterChip(selected=themeName==v,onClick={setTheme(v)},label={Text(when(v){"mint"->"Mint";"pearl"->"Pearl";else->"Obsidian"},fontSize=11.sp)})}
+                }
+            }}
+            item {SettingsGroup(p,"Bảo mật & tài khoản"){
+                Row(verticalAlignment=Alignment.CenterVertically){Text("Khóa ứng dụng",modifier=Modifier.weight(1f));Switch(lockEnabled,::setDeviceLock)}
+                TextButton(onClick={confirm=true}){Text("Đăng xuất")}
+            }}
+        }
+        if(confirm)AlertDialog(onDismissRequest={confirm=false},title={Text("Đăng xuất tài khoản nhân viên?")},
+            confirmButton={TextButton(onClick={confirm=false;logout()}){Text("Đăng xuất")}},
+            dismissButton={TextButton(onClick={confirm=false}){Text("Bỏ qua")}})
     }
 
     @Composable
@@ -1194,7 +1245,16 @@ class MainActivity : ComponentActivity() {
         } else loadEditorSlots()
     }
 
-    private fun loadEditorSlots() {
+    private fun openAvailabilityBooking(date: LocalDate, service: String, guests: Int, time: String, minutes: Int) {
+        if (!authenticated || !deviceUnlocked || actionLoading || date < LocalDate.now(zone)) return
+        openBookingEditor()
+        editorDate = date
+        editorServiceId = service
+        editorGuests = guests
+        loadEditorSlots(time, minutes)
+    }
+
+    private fun loadEditorSlots(prefillTime: String? = null, prefillMinutes: Int? = null) {
         val gen = ++editorRequestGeneration
         val service = editorServiceId
         val day = editorDate.format(dayFmt)
@@ -1231,11 +1291,18 @@ class MainActivity : ComponentActivity() {
                 if (movingId != null) args.put(JSONObject().put("bookingId", movingId))
                 else if (guests > 1) args.put(JSONObject().put("guestCount", guests))
                 val rows = api.callArray("adminAvailability", args)
-                val slots = (0 until rows.length()).mapNotNull { rows.optString(it).takeIf(String::isNotBlank) }
+                val rawSlots = (0 until rows.length()).map { rows.get(it) as? String ?: error("Giờ không hợp lệ.") }
+                require(rawSlots.all { it.matches(Regex("(?:[01][0-9]|2[0-3]):[0-5][0-9]")) })
+                val slots = R93ParityPolicy.validSlots(LocalDate.parse(day), rawSlots, LocalDateTime.now(zone))
+                val freshMinutes = freshServices.first { it.optString("id") == service }.optInt("minutes")
                 withContext(Dispatchers.Main) {
                     if (editorOpen && editorRequestGeneration == gen) {
                         editorSlots = slots
                         editorSlotsBusy = false
+                        if(prefillTime!=null) {
+                            if(prefillMinutes==freshMinutes && prefillTime in slots) editorTime=prefillTime
+                            else editorError="Khung giờ hoặc thời lượng đã thay đổi. Hãy chọn lại."
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -1429,11 +1496,14 @@ class MainActivity : ComponentActivity() {
             val hay = listOf(b.optString("name"), b.optString("phone"), b.optString("service")).joinToString(" ").lowercase()
             ok && (bookingSearch.isBlank() || hay.contains(bookingSearch.lowercase()))
         }.sortedWith(compareBy<JSONObject> { it.optString("time") }.thenBy { displayName(it) }.thenBy { it.optString("id") })
-        val names = if (staffAccount) listOf("Cần phục vụ", "Đang chờ", "Đã đến", "Đang làm", "Hoàn thành", "Không đến", "Đã hủy", "Tất cả", "Cần kiểm tra")
-            else listOf("Cần phục vụ", "Đang chờ", "Đã đến", "Đang làm", "Hoàn thành", "Không đến", "Đã hủy", "Tất cả", "Cần kiểm tra")
+        val names = listOf("Lịch đã đặt", "Lịch còn lại", "Cần phục vụ", "Đang chờ", "Đã đến", "Đang làm", "Hoàn thành", "Không đến", "Đã hủy", "Tất cả", "Cần kiểm tra", "Đã đến (tổng)", "Quá giờ", "Sắp đến")
         LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)) {
             item {
+                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                    Button(onClick={},enabled=false,modifier=Modifier.weight(1f)){Text("Lịch hẹn")}
+                    OutlinedButton(onClick={screen="availability"},modifier=Modifier.weight(1f)){Text("Giờ trống")}
+                }
                 VIPPanel(p) {
                     Row(verticalAlignment = Alignment.Top) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1832,6 +1902,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
             item {
+                OutlinedButton(onClick = { startQrPhoto() }, modifier = Modifier.fillMaxWidth()) { Text("Chọn ảnh chứa mã QR") }
                 OutlinedButton(onClick = { openSmartLink() }, modifier = Modifier.fillMaxWidth()) {
                     Icon(Icons.Default.CreditCard, null)
                     Spacer(Modifier.width(8.dp))
@@ -2507,8 +2578,8 @@ class MainActivity : ComponentActivity() {
 
     // Keep booking-only statistics distinct from the authoritative service-visit ledger.
     // Never substitute zero walk-ins or points when the ledger cannot be loaded.
-    private fun loadServiceVisitSummary(from: String, to: String, bookings: List<JSONObject>): ServiceVisitSummary {
-        val report = api.call("adminBusinessReport", JSONArray().put(from).put(to))
+    private fun loadServiceVisitSummary(from: String, to: String, bookings: List<JSONObject>, suppliedReport: JSONObject? = null): ServiceVisitSummary {
+        val report = suppliedReport ?: api.call("adminBusinessReport", JSONArray().put(from).put(to))
         val totals = report.getJSONObject("totals")
         val visits = report.getJSONObject("serviceVisits")
         val items = visits.getJSONArray("items")
@@ -2570,10 +2641,9 @@ class MainActivity : ComponentActivity() {
                 check(api.verifyOwnerSession() == "owner") { "Chỉ chủ tiệm được xem báo cáo." }
                 val from = start.format(dayFmt)
                 val to = end.format(dayFmt)
-                val arr = api.callArray("adminList", JSONArray().put(from).put(to))
-                val data = reportFilter("Tổng lịch", requireNotNull(reportJsonRows(arr)), false)
-                    .filter { it.optString("date") in from..to }
-                val summary = loadServiceVisitSummary(from, to, data)
+                val bundle = r93ReportReader.read(R93ParityPolicy.Range(start,end))
+                val data = bundle.bookings
+                val summary = loadServiceVisitSummary(from, to, data, bundle.report)
                 withContext(Dispatchers.Main) {
                     if (generation == reportGeneration && authenticated && !staffAccount &&
                         reportRange == range) {
@@ -4560,6 +4630,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun logout() {
+        r93Session = UUID.randomUUID().toString()
+        authenticated = false
         actionLoading = true
         lifecycleScope.launch(Dispatchers.IO) {
             BookingAlerts.unregisterBeforeLogout(this@MainActivity)
@@ -4576,26 +4648,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
-    private fun bookingCategory(b: JSONObject): String {
-        if (b.cancelled()) return "Đã hủy"
-        if (b.noShow()) return "Không đến"
-        if (b.completed()) return "Hoàn thành"
-        if (b.optString("status") != "active") return "Cần kiểm tra"
-        return when (if (b.isNull("serviceStage")) "pending" else b.optString("serviceStage")) {
-            "pending" -> "Đang chờ"
-            "arrived" -> "Đã đến"
-            "serving" -> "Đang làm"
-            else -> "Cần kiểm tra"
-        }
-    }
-    private fun matchesCalendarFilter(b: JSONObject, filter: String): Boolean {
-        val category = bookingCategory(b)
-        return when (filter) {
-            "Tất cả", "Lịch chưa hủy" -> category != "Đã hủy"
-            "Cần phục vụ" -> category in listOf("Đang chờ", "Đã đến", "Đang làm")
-            else -> category == filter
-        }
-    }
+    private fun bookingCategory(b: JSONObject): String = R93ParityPolicy.category(b.optString("status"),
+        if(b.isNull("attendanceOutcome"))null else b.optString("attendanceOutcome"),
+        if(b.isNull("serviceStage"))null else b.optString("serviceStage"))
+    private fun matchesCalendarFilter(b: JSONObject, filter: String): Boolean =
+        R93ParityPolicy.matches(bookingCategory(b),filter,b.optString("date"),b.optString("time"),b.optString("endTime"),LocalDateTime.now(zone))
     private fun bookingSourceLabel(b: JSONObject): String = when (b.optString("bookingSource").lowercase()) {
         "phone" -> "Điện thoại"
         "online" -> "Đặt trực tuyến"

@@ -25,6 +25,11 @@ final class ApiClient {
     }
 
     String verifyOwnerSession() throws Exception {
+        return verifiedSessionScope().split("\\n", 2)[0];
+    }
+
+    // Identity is used only in RAM to reject cross-account report responses.
+    String verifiedSessionScope() throws Exception {
         JSONObject response = authAction("session");
         if (!Boolean.TRUE.equals(response.opt("ok")) || !(response.opt("email") instanceof String) || response.optString("email", "").trim().isEmpty()) {
             throw new Exception("Máy chủ chưa xác nhận phiên đăng nhập. Sẽ tự thử lại.");
@@ -33,7 +38,7 @@ final class ApiClient {
         if (!("owner".equals(role) || "staff".equals(role))) {
             throw new Exception("Vai trò HouseNail không hợp lệ.");
         }
-        return role;
+        return role + "\n" + response.getString("email").trim().toLowerCase(java.util.Locale.ROOT);
     }
 
     boolean logoutOwnerSession() {

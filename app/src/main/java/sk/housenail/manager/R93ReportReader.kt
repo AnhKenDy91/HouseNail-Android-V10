@@ -1,0 +1,146 @@
+package sk.housenail.manager
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** Full R90/R93 bundle verification shared by the native home overview and detailed report.
+ *  In this QA stage, every call is fresh and online. No unverified data is written to disk
+ *  or used to authorize a mutation. Conditional and encrypted durable caching remain a separate gate.
+ */
+internal class R93ReportReader(private val api: ApiClient) {
+    data class Entry(
+        val range: R93ParityPolicy.Range, val report: JSONObject, val bookings: List<JSONObject>,
+        val visits: List<JSONObject>, val sources: R93ParityPolicy.SourceGroups,
+        val newContacts: List<JSONObject>?, val returningContacts: List<JSONObject>?,
+        val cards: List<JSONObject>?, val version: String, val checkedAt: Long
+    )
+    private fun ownerRead(action: String, args: JSONArray): JSONObject {
+        val scope = api.verifiedSessionScope()
+        check(scope.startsWith("owner\n")) { "Chỉ chủ tiệm được xem báo cáo." }
+        val result = api.call(action, args)
+        check(api.verifiedSessionScope() == scope) { "Phiên đã thay đổi. Hãy tải lại." }
+        return result
+    }
+    fun read(range: R93ParityPolicy.Range): Entry {
+        val from = range.from.toString()
+        val to = range.to.toString()
+        val bundle = ownerRead("adminBusinessReportBundle", JSONArray().put(from).put(to).put(JSONObject.NULL))
+        return validate(bundle, range)
+    }
+    fun previous(range: R93ParityPolicy.Range): Int {
+        val value = ownerRead("adminReportOverviewCompare", JSONArray().put(range.from.toString()).put(range.to.toString()))
+        val summary = value.getJSONObject("summary")
+        require(number(value,"protocol")==1 && number(summary,"protocol")==1 &&
+            text(value,"from")==range.from.toString() && text(value,"to")==range.to.toString() &&
+            text(summary,"from")==range.from.toString() && text(summary,"to")==range.to.toString() &&
+            R93ParityPolicy.validVersion(text(value,"snapshotVersion"))) { "Số liệu kỳ trước không hợp lệ." }
+        val c=summary.getJSONObject("counts")
+        val total=number(c,"serviceVisits"); val booking=number(c,"bookingVisits"); val direct=number(c,"directVisits")
+        require(total>=0 && booking in 0..total && direct==total-booking)
+        return total
+    }
+    fun usage(): R93ParityPolicy.Usage {
+        val j=ownerRead("adminCustomerAppUsage", JSONArray())
+        val u=R93ParityPolicy.Usage(number(j,"version"),number(j,"totalAccounts"),number(j,"appAccounts"),
+            number(j,"iosAccounts"),number(j,"androidAccounts"),number(j,"recentAppAccounts"),number(j,"webAccounts"),
+            number(j,"bothAccounts"),number(j,"unclassifiedAccounts"))
+        require(u.valid) { "Số liệu tài khoản không hợp lệ." }; return u
+    }
+    companion object {
+        internal fun rows(array: JSONArray): List<JSONObject> = (0 until array.length()).map { array.getJSONObject(it) }
+        private fun ids(array: JSONArray): List<String> = (0 until array.length()).map { array.get(it) as? String ?: error("ID không hợp lệ.") }
+        private fun number(j: JSONObject,k:String): Int {
+            val value=j.get(k) as? Number ?: error("Trường số không hợp lệ: $k")
+            val result=value.toLong()
+            require(value.toDouble()==result.toDouble() && result in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) { "Trường số không hợp lệ: $k" }
+            return result.toInt()
+        }
+        private fun text(j:JSONObject,k:String):String = j.get(k) as? String ?: error("Trường văn bản không hợp lệ: $k")
+        private fun optionalText(j:JSONObject,k:String):String? = if(j.isNull(k)) null else text(j,k)
+        private fun optionalNumber(j:JSONObject,k:String):Int? = if(j.isNull(k)) null else number(j,k)
+        internal fun category(row:JSONObject)=R93ParityPolicy.category(text(row,"status"),optionalText(row,"attendanceOutcome"),optionalText(row,"serviceStage"))
+        private fun people(row:JSONObject)=maxOf(1,optionalNumber(row,"guestCount") ?: 1)
+        private fun key(row:JSONObject)=R93ParityPolicy.BookingKey(text(row,"id"),category(row),optionalText(row,"phone"),optionalText(row,"bookingSource").orEmpty())
+        fun validate(bundle:JSONObject,range:R93ParityPolicy.Range):Entry {
+            val from=range.from.toString(); val to=range.to.toString(); val version=text(bundle,"snapshotVersion")
+            require(number(bundle,"protocol")==1 && text(bundle,"from")==from && text(bundle,"to")==to &&
+                R93ParityPolicy.validVersion(version) && bundle.opt("unchanged")==false) { "Máy chủ chưa trả bản báo cáo đầy đủ hợp lệ." }
+            val raw=rows(bundle.getJSONArray("bookings")); val report=bundle.getJSONObject("report")
+            require(text(report,"from")==from && text(report,"to")==to)
+            val unique=linkedMapOf<String,JSONObject>()
+            for(b in raw) {
+                val id=text(b,"id")
+                require(id.isNotBlank() && range.contains(text(b,"date")) && b.opt("localSnapshotOnly")!=true)
+                val old=unique.putIfAbsent(id,b)
+                require(old==null || old.toString()==b.toString()) { "Lịch trùng hoặc mâu thuẫn." }
+            }
+            val bookings=unique.values.sortedWith(compareBy<JSONObject>{text(it,"date")}.thenBy{text(it,"time")}.thenBy{text(it,"id")})
+            val completed=bookings.filter{category(it)=="Hoàn thành"}
+            val v=report.getJSONObject("serviceVisits")
+            require(text(v,"from")==from && text(v,"to")==to)
+            val visits=rows(v.getJSONArray("items"))
+            require(visits.map{text(it,"id")}.toSet().size==visits.size && visits.all{
+                text(it,"id").isNotBlank() && range.contains(text(it,"date")) && text(it,"source")!="new_card" &&
+                    number(it,"points")>=0 && (optionalNumber(it,"people")?.let{n->n>0}!=false)
+            })
+            val via=visits.filter{text(it,"source")=="booking"}
+            require(number(v,"total")==visits.size && number(v,"bookingCount")==via.size &&
+                number(v,"outsideCount")==visits.size-via.size && number(v,"recoveredCount")==visits.count{text(it,"source")=="recovered"} &&
+                completed.size==via.size) { "Lịch và số lượt phục vụ chưa khớp." }
+            if(via.all{text(it,"id").startsWith("booking:")}) require(via.map{text(it,"id").removePrefix("booking:")}.toSet()==completed.map{text(it,"id")}.toSet())
+            val accounting=report.getJSONObject("accounting")
+            val attendance=rows(accounting.getJSONArray("attendance"))
+            val completedById=completed.associateBy{text(it,"id")}
+            val actual=attendance.mapNotNull{optionalNumber(it,"actualPeople")}
+            require(number(accounting,"version")==1 && number(accounting,"appointments")==bookings.size &&
+                number(accounting,"bookedPeople").toLong()==bookings.sumOf{people(it).toLong()} &&
+                number(accounting,"completedAppointments")==via.size && attendance.size==completed.size &&
+                attendance.map{text(it,"bookingId")}.toSet()==completedById.keys &&
+                number(accounting,"completedBookedPeople").toLong()==attendance.sumOf{number(it,"bookedPeople").toLong()} &&
+                number(accounting,"confirmedAppointments")==actual.size &&
+                number(accounting,"unknownActualAppointments")==attendance.size-actual.size &&
+                number(accounting,"confirmedActualPeople").toLong()==actual.sumOf{it.toLong()} &&
+                number(accounting,"loyaltyPoints")>=0 &&
+                (optionalNumber(v,"points")?.let{it==number(accounting,"loyaltyPoints")}!=false))
+            for(a in attendance) {
+                val b=completedById.getValue(text(a,"bookingId")); val revision=number(a,"revision")
+                val n=optionalNumber(a,"actualPeople")
+                require(number(a,"bookedPeople")==people(b) && number(a,"version")==number(b,"version") &&
+                    text(a,"completedAt")==text(b,"completedAt") && number(a,"version")>=0 && revision>=0 &&
+                    (if(n==null) revision==0 else n in 1..100 && revision>0))
+            }
+            report.optJSONObject("staffAssignments")?.let{ assignment ->
+                val staff=rows(assignment.getJSONArray("rows"))
+                val staffIds=bookings.associate { text(it,"id") to ids(it.getJSONArray("staffIds")).toSet() }
+                val assigned=bookings.filter{staffIds.getValue(text(it,"id")).isNotEmpty()}
+                val staffKeys=staff.map{text(it,"id")}
+                require(staffKeys.all{it.isNotBlank()} && staffKeys.toSet().size==staffKeys.size &&
+                    number(assignment,"uniqueAssigned")==assigned.size && number(assignment,"unassigned")==bookings.size-assigned.size &&
+                    number(assignment,"shared")==assigned.count{staffIds.getValue(text(it,"id")).size>1} &&
+                    staffKeys.toSet().containsAll(staffIds.values.flatten()))
+                for(s in staff) {
+                    val mine=assigned.filter{text(s,"id") in staffIds.getValue(text(it,"id"))}
+                    require(number(s,"assigned")==mine.size && number(s,"completed")==mine.count{category(it)=="Hoàn thành"} &&
+                        number(s,"remaining")==mine.count{category(it) in listOf("Đang chờ","Đã đến","Đang làm")} &&
+                        number(s,"noShow")==mine.count{category(it)=="Không đến"} && number(s,"cancelled")==mine.count{category(it)=="Đã hủy"} &&
+                        number(s,"review")==mine.count{category(it)=="Cần kiểm tra"})
+                }
+            }
+            val keys=bookings.map(::key); val groups=report.optJSONObject("overviewGroups")
+            val sources=runCatching {
+                val group=groups!!.getJSONObject("sources")
+                val result=R93ParityPolicy.SourceGroups(ids(group.getJSONArray("app")),ids(group.getJSONArray("web")),
+                    ids(group.getJSONArray("management")),ids(group.getJSONArray("unknown")))
+                require(R93ParityPolicy.validSources(keys,number(groups,"version"),result)); result
+            }.getOrElse { R93ParityPolicy.fallbackSources(keys) }
+            val contacts=runCatching {
+                val newIds=ids(groups!!.getJSONArray("newContacts")); val returning=ids(groups.getJSONArray("returningContacts"))
+                require(R93ParityPolicy.validContacts(keys,number(groups,"version"),newIds,returning))
+                val byId=bookings.associateBy{text(it,"id")}
+                newIds.map{byId.getValue(it)} to returning.map{byId.getValue(it)}
+            }.getOrNull()
+            val cards=report.optJSONObject("membership")?.optJSONArray("newCards")?.let(::rows)
+            return Entry(range,report,bookings,visits,sources,contacts?.first,contacts?.second,cards,version,System.currentTimeMillis())
+        }
+    }
+}

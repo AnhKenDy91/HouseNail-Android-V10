@@ -1,10 +1,8 @@
-name: QA full audit HouseNail Android
+name: QA Android 150 R93 parity
 on:
   workflow_dispatch:
   push:
-    branches: [integration/android-r38]
-    paths:
-      - '.github/workflows/qa-full-audit-android.yml'
+    branches: [integration/android-150-r93-parity-qa]
 permissions:
   contents: read
 jobs:
@@ -55,6 +53,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: HouseNail-Manager-21.10.128-QA-debug
+          name: HouseNail-Manager-21.10.150-R93-QA-debug
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error

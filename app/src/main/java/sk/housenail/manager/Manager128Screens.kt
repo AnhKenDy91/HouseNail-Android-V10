@@ -199,7 +199,8 @@ private data class PaperPreview128(
 @Composable
 internal fun SmartPrintedLink128(
     api: ApiClient, paper: String?, token: String?,
-    scanPaper: () -> Unit, scanToken: () -> Unit, clearToken: () -> Unit,
+    scanPaper: () -> Unit, scanToken: () -> Unit,
+    photoPaper: () -> Unit, photoToken: () -> Unit, clearToken: () -> Unit,
     onAssigned: (String) -> Unit, onLogin: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -285,6 +286,10 @@ internal fun SmartPrintedLink128(
             }
             Button(enabled = !busy && paper != null, onClick = scanToken, modifier = Modifier.fillMaxWidth()) {
                 Text("2 · Quét QR ghép thẻ từ app khách")
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(enabled = !busy, onClick = photoPaper, modifier = Modifier.weight(1f)) { Text("Ảnh thẻ giấy") }
+                OutlinedButton(enabled = !busy && paper != null, onClick = photoToken, modifier = Modifier.weight(1f)) { Text("Ảnh mã ghép") }
             }
             Text("Mã ghép có hiệu lực tối đa 2 phút và chỉ dùng một lần.", fontSize = 12.sp)
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
