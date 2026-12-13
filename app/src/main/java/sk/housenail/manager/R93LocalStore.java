@@ -16,9 +16,7 @@ import org.json.JSONObject;
 final class R93LocalStore {
     private static final String ALIAS="hn.manager.r93.snapshots.v1";
     private static final String GRANT_ALIAS="hn.manager.r93.offline.grant.v1";
-    private static final long TRANSPORT_AGE=7L*24*60*60*1000;
-    private static final long GRANT_AGE=24L*60*60*1000;
-    private static final long BUDGET=8L*1024*1024;
+    private static final long GRANT_AGE=R107SnapshotPolicy.GRANT_AGE;
     private static File dir,grantFile;
     private static Context app;
     private static long generation=0L;
@@ -91,13 +89,18 @@ final class R93LocalStore {
     private static JSONObject read(String scope,String key){
         if(dir==null)return null;
         try{
-            String id=slot(scope,key);File f=new File(dir,id+".bin");
+            String id=slot(scope,key);
+            File f=new File(dir,R107SnapshotPolicy.fileName(id,key));
+            // Legacy snapshots retain their original seven-day policy until a verified refresh.
+            // Never fall back to older data when a new-format record exists but fails validation.
+            if(!f.isFile()&&R107SnapshotPolicy.longDisplay(key))f=new File(dir,id+".bin");
             byte[] data=HNSealedFiles.read(f,ALIAS,id);
             if(data==null)return null;
             JSONObject j=new JSONObject(new String(data,StandardCharsets.UTF_8));
-            long age=System.currentTimeMillis()-j.getLong("at");
+            long now=System.currentTimeMillis();
             JSONObject value=j.getJSONObject("value");
-            if(age<0||age>=TRANSPORT_AGE||!HNVerifiedCache.safeForDisk(value,0)){
+            long maxAge=R107SnapshotPolicy.longDisplay(key)?R107SnapshotPolicy.fileAge(f.getName()):R107SnapshotPolicy.SHORT_AGE;
+            if(!R107SnapshotPolicy.fresh(j.getLong("at"),now,maxAge)||!HNVerifiedCache.safeForDisk(value,0)){
                 HNSealedFiles.erase(f);return null;
             }
             return j;
@@ -127,19 +130,25 @@ final class R93LocalStore {
         String scope=HNNativeSession.verifiedScope(ticket);if(!validScope(scope))return;
         try{
             if(!HNVerifiedCache.safeForDisk(value,0)){remove(ticket,key);return;}
-            String id=slot(scope,key);File f=new File(dir,id+".bin");long now=System.currentTimeMillis();
+            String id=slot(scope,key);File f=new File(dir,R107SnapshotPolicy.fileName(id,key));long now=System.currentTimeMillis();
             byte[] raw=new JSONObject().put("at",now).put("value",value).toString().getBytes(StandardCharsets.UTF_8);
-            if(raw.length>HNSealedFiles.MAX_BYTES){HNSealedFiles.erase(f);return;}
+            if(raw.length>HNSealedFiles.MAX_BYTES){remove(ticket,key);return;}
             JSONObject prior=read(scope,key);
-            if(prior!=null&&now-prior.optLong("at")<3600000&&prior.getJSONObject("value").toString().equals(value.toString()))return;
+            if(prior!=null&&f.isFile()&&now-prior.optLong("at")<3600000&&prior.getJSONObject("value").toString().equals(value.toString()))return;
             if(!HNNativeSession.isCurrent(ticket)||generation!=expectedGeneration)return;
-            HNSealedFiles.write(f,ALIAS,id,raw);prune();
+            HNSealedFiles.write(f,ALIAS,id,raw);
+            if(R107SnapshotPolicy.longDisplay(key))HNSealedFiles.erase(new File(dir,id+".bin"));
+            prune();
         }catch(Exception ignored){}
     }
     private static void remove(HNNativeSession.Ticket ticket,String key){
         String scope=HNNativeSession.verifiedScope(ticket);
         if(dir==null||!validScope(scope))return;
-        try{HNSealedFiles.erase(new File(dir,slot(scope,key)+".bin"));}catch(Exception ignored){}
+        try{
+            String id=slot(scope,key);
+            HNSealedFiles.erase(new File(dir,id+".bin"));
+            if(R107SnapshotPolicy.longDisplay(key))HNSealedFiles.erase(new File(dir,R107SnapshotPolicy.fileName(id,key)));
+        }catch(Exception ignored){}
     }
     static synchronized void discardTransport(HNNativeSession.Ticket ticket,long expectedGeneration,String key){
         if(generation==expectedGeneration)remove(ticket,"transport:"+key);
@@ -150,8 +159,9 @@ final class R93LocalStore {
     private static void prune(){
         File[] files=files();Arrays.sort(files,Comparator.comparingLong(File::lastModified).reversed().thenComparing(File::getName));
         long sum=0;int count=0;long now=System.currentTimeMillis();
-        for(File f:files){long n=f.length(),age=now-f.lastModified();
-            if(age<0||age>=TRANSPORT_AGE||count>=64||n>BUDGET-sum)HNSealedFiles.erase(f);else{sum+=n;count++;}}
+        for(File f:files){long n=f.length();
+            if(!R107SnapshotPolicy.retain(f.lastModified(),now,f.getName(),n,sum,count))HNSealedFiles.erase(f);
+            else{sum+=n;count++;}}
     }
     static synchronized long[] summary(){
         prune();long bytes=0,count=0,at=0;for(File f:files()){bytes+=f.length();count++;at=Math.max(at,f.lastModified());}

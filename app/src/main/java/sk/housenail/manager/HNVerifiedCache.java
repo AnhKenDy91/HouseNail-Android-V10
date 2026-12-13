@@ -10,8 +10,8 @@ import org.json.*;
 /** R93 authenticated conditional reads. Disk candidates are NEVER served without a current server response. */
 final class HNVerifiedCache {
     private static final String ALIAS="hn.manager.readcache.v1";
-    private static final long AGE=7L*24*60*60*1000;
-    private static final long BUDGET=8L*1024*1024;
+    private static final long AGE=R107SnapshotPolicy.SHORT_AGE;
+    private static final long BUDGET=R107SnapshotPolicy.VERIFIED_BUDGET;
     private static final Set<String> DISK=new HashSet<>(Arrays.asList(
         "adminList","adminLoyaltyList","adminNoShowCustomerInfo","adminLoyaltyAccounting",
         "adminConfig","adminServiceDurations","adminCapacityConfig","adminBookingControl",
@@ -110,7 +110,11 @@ final class HNVerifiedCache {
     private static File[] records(){File[] files=dir==null?null:dir.listFiles(f->f.isFile()&&f.getName().endsWith(".bin"));return files==null?new File[0]:files;}
     private static void prune(){
         File[] files=records();Arrays.sort(files,Comparator.comparingLong(File::lastModified).reversed());
-        long sum=0;int count=0;for(File f:files){long n=f.length();if(count>=24||n>BUDGET-sum)HNSealedFiles.erase(f);else{sum+=n;count++;}}
+        long sum=0,now=System.currentTimeMillis();int count=0;
+        for(File f:files){long n=f.length();
+            if(!R107SnapshotPolicy.fresh(f.lastModified(),now,AGE)||n<=0||count>=R107SnapshotPolicy.VERIFIED_COUNT||n>BUDGET-sum)HNSealedFiles.erase(f);
+            else{sum+=n;count++;}
+        }
     }
     static synchronized long[] summary(){long bytes=0,last=0,count=0,now=System.currentTimeMillis();for(File f:records()){long at=f.lastModified();if(now-at>=0&&now-at<AGE){bytes+=f.length();last=Math.max(last,at);count++;}}return new long[]{bytes,count,last};}
     static synchronized void clear(){generation++;latest.clear();for(File f:records())HNSealedFiles.erase(f);try{HNSealedFiles.destroyKey(ALIAS);}catch(Exception ignored){}}
