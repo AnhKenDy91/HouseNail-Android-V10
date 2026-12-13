@@ -1,5 +1,5 @@
 {
-  "release": "R106-unified-system",
+  "release": "R106-unified-system-final",
   "component": "manager-android",
   "repository": "AnhKenDy91/HouseNail-Android-V10",
   "branch": "integration/android-150-r93-parity-qa",
@@ -14,7 +14,9 @@
     "app/src/main/java/sk/housenail/manager/R93PaperManagement.kt",
     "app/src/main/java/sk/housenail/manager/R93ReportReader.kt",
     "app/src/main/java/sk/housenail/manager/MainActivity.kt",
-    "app/src/test/java/sk/housenail/manager/R102CursorGateTest.kt"
+    "app/src/test/java/sk/housenail/manager/R102CursorGateTest.kt",
+    "app/src/main/java/sk/housenail/manager/R93HealthScreen.kt",
+    "app/src/test/java/sk/housenail/manager/R106HealthPolicyTest.kt"
   ],
-  "releaseStatus": "QA only; not production-approved"
+  "releaseStatus": "QA only; manual build; device/provider QA pending"
 }

@@ -51,6 +51,12 @@ internal object R93HealthPolicy {
     data class Health(val checkedAt:String,val sections:List<Section>)
     data class Section(val title:String,val rows:List<Pair<String,String>>,val note:String?=null)
     private fun ready(value:Boolean)=if(value)"Đã xác minh" else "Chưa sẵn sàng"
+    internal fun configurationText(value:String?):String=when(value){
+        "configured"->"Đã cấu hình"
+        "not-configured"->"Chưa cấu hình"
+        else->"Chưa xác minh"
+    }
+    internal fun databaseText(value:String?):String=if(value=="read-confirmed")"Đã đọc dữ liệu" else "Chưa xác minh"
     private fun number(value:Int?)=value?.toString()?:"Chưa xác minh"
     private fun time(value:String?):String{
         if(value==null)return "Chưa xác minh"
@@ -72,12 +78,23 @@ internal object R93HealthPolicy {
         val receipts=if(j.isNull("notificationReceipts"))null else j.getJSONObject("notificationReceipts")
         val count=perf.integer("indexCount");val expected=perf.integer("indexExpected")
         val window=metrics.integer("windowMinutes")
+        val diagnostics=j.optJSONObject("systemDiagnostics")?.takeIf{it.opt("protocol")==1}
+        fun diagnostic(key:String):String?=diagnostics?.opt(key) as? String
         return Health(checked,listOf(
             Section("Máy chủ và dữ liệu",listOf(
                 "Backend" to build,"Phiên bản dữ liệu" to ready(perf.flag("versionReady")),
                 "Chỉ mục R91" to "$count/$expected","Đồng bộ theo khách" to ready(history.flag("ready")),
                 "Báo cáo lưu sẵn" to ready(cache.flag("ready")),
                 "Bản tổng hợp còn hiệu lực" to number(cache.optionalInt("unexpired")),"Kiểm tra lúc" to time(checked))),
+            Section("Kết nối và kênh thông báo",listOf(
+                "D1" to databaseText(diagnostic("database")),
+                "Realtime" to configurationText(diagnostic("realtime")),
+                "APNs Manager" to configurationText(diagnostic("managerAPNs")),
+                "APNs Customer" to configurationText(diagnostic("customerAPNs")),
+                "FCM Customer" to configurationText(diagnostic("customerFCM")),
+                "Marketing Android" to configurationText(diagnostic("marketingFCM")),
+                "Nhận push trên thiết bị" to "Chưa xác minh"),
+                "Đã cấu hình không chứng minh kết nối hoặc thiết bị đã nhận push."),
             Section("Thông báo",listOf(
                 "Chờ xử lý" to number(queue?.integer("pending")),"Đến hạn" to number(queue?.integer("due")),
                 "Lỗi" to number(queue?.integer("failed")),"Chưa rõ kết quả" to number(queue?.integer("uncertain")),
@@ -114,14 +131,19 @@ internal fun R93HealthScreen(api:ApiClient,p:MainActivity.Palette,session:String
     var health by remember(session){mutableStateOf<R93HealthPolicy.Health?>(null)}
     var audit by remember(session){mutableStateOf<R93HealthPolicy.Audit?>(null)}
     var busy by remember(session){mutableStateOf(false)}
+    var generation by remember(session){mutableStateOf(0L)}
+    var healthCurrent by remember(session){mutableStateOf(false)}
+    var auditCurrent by remember(session){mutableStateOf(false)}
+    var pending by remember(session){mutableStateOf<kotlinx.coroutines.Job?>(null)}
     var error by remember(session){mutableStateOf<String?>(null)}
     var active by remember(session){mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))}
     fun load(auditOnly:Boolean){
         val ticket=credential?:return
         if(!active||busy||!HNNativeSession.isCurrent(ticket))return
+        val request=++generation
         busy=true;error=null
-        if(auditOnly)audit=null else health=null
-        scope.launch{
+        if(auditOnly)auditCurrent=false else healthCurrent=false
+        pending=scope.launch{
             try{
                 val data=withContext(Dispatchers.IO){
                     val identity=api.verifiedSessionScope()
@@ -132,26 +154,36 @@ internal fun R93HealthScreen(api:ApiClient,p:MainActivity.Palette,session:String
                     verified
                 }
                 check(HNNativeSession.isCurrent(ticket))
-                if(active)when(data){is R93HealthPolicy.Audit->audit=data;is R93HealthPolicy.Health->health=data}
+                if(active&&request==generation)when(data){
+                    is R93HealthPolicy.Audit->{audit=data;auditCurrent=true}
+                    is R93HealthPolicy.Health->{health=data;healthCurrent=true}
+                }
             }catch(e:CancellationException){throw e}
-            catch(e:ApiClient.AuthException){onLogin()}
-            catch(_:Exception){error="Chưa đọc được trạng thái. Kiểm tra kết nối và phiên bản backend."}
-            finally{busy=false}
+            catch(e:ApiClient.AuthException){if(active&&request==generation)onLogin()}
+            catch(_:Exception){if(active&&request==generation)error="Chưa đọc được trạng thái. Kiểm tra kết nối và phiên bản backend."}
+            finally{if(request==generation){busy=false;pending=null}}
         }
     }
     DisposableEffect(lifecycle,session){
         val observer=LifecycleEventObserver{_,event->when(event){
             Lifecycle.Event.ON_RESUME->active=true
-            Lifecycle.Event.ON_PAUSE,Lifecycle.Event.ON_STOP->{active=false;health=null;audit=null}
+            Lifecycle.Event.ON_PAUSE,Lifecycle.Event.ON_STOP->{
+                active=false;generation++;pending?.cancel();pending=null;busy=false
+                healthCurrent=false;auditCurrent=false;health=null;audit=null
+            }
             else->Unit
         }}
-        lifecycle.addObserver(observer);onDispose{lifecycle.removeObserver(observer)}
+        lifecycle.addObserver(observer);onDispose{
+            lifecycle.removeObserver(observer);generation++;pending?.cancel();pending=null
+        }
     }
     LaunchedEffect(session,active){if(active&&!busy)load(false)}
     LazyColumn(contentPadding=PaddingValues(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
         item{
             Text("Sức khỏe hệ thống",fontSize=24.sp,fontWeight=FontWeight.SemiBold,color=p.ink)
             Text("Chỉ chủ tiệm · Kiểm tra trạng thái thực từ máy chủ",fontSize=13.sp,color=p.secondary)
+            R93HealthRow(p,"Manager APK",BuildConfig.VERSION_NAME+" ("+BuildConfig.VERSION_CODE+")")
+            if(health!=null&&!healthCurrent)Text("Kết quả lần trước · chưa xác minh lại",fontSize=12.sp,color=p.secondary)
             if(busy)LinearProgressIndicator(Modifier.fillMaxWidth())
             error?.let{Text(it,color=MaterialTheme.colorScheme.error,fontSize=13.sp)}
             Button(onClick={load(false)},enabled=active&&!busy,modifier=Modifier.fillMaxWidth()){Text("Cập nhật trạng thái")}
@@ -165,6 +197,7 @@ internal fun R93HealthScreen(api:ApiClient,p:MainActivity.Palette,session:String
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(p.surface).padding(14.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
                 Text("Toàn vẹn dữ liệu",fontWeight=FontWeight.Bold,color=p.ink)
                 if(a!=null){
+                    if(!auditCurrent)Text("Kết quả kiểm tra lần trước",fontSize=12.sp,color=p.secondary)
                     Text(if(a.requiresReview)"Có dữ liệu cần đối chiếu." else if(a.complete)"Không phát hiện bất thường theo quy tắc đã chạy." else "Một số quy tắc chưa kiểm tra được.",fontSize=13.sp,color=p.secondary)
                     a.checks.forEach{check->R93HealthRow(p,check.title,check.result)}
                     R93HealthRow(p,"Kiểm tra lúc",a.checkedAt)
