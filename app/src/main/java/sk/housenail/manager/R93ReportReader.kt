@@ -81,9 +81,7 @@ internal class R93ReportReader(private val api: ApiClient) {
             while(cache.size>3)cache.remove(cache.keys.first())
         }else cache.remove(range)
         R93LocalStore.saveTransport(credential,diskGeneration,key,JSONObject().put("bundle",bundle))
-        val metrics=R107OfflineReport.snapshot(range,value.bookings).put("visits",value.visits.size)
-            .put("bookingVisits",value.visits.count{it.optString("source")=="booking"})
-            .put("direct",value.visits.count{it.optString("source")!="booking"})
+        val metrics=R107OfflineReport.ownerSnapshot(range,value.bookings,value.visits,value.report)
         R93LocalStore.saveDisplay(credential,diskGeneration,"report:latest",metrics)
         R93LocalStore.saveDisplay(credential,diskGeneration,key,metrics)
         return value

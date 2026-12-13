@@ -8,6 +8,9 @@ import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Locale;
+import java.util.ArrayList;
+import java.util.List;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /** Account-scoped, bounded encrypted storage for transport candidates and sanitized display snapshots.
@@ -103,6 +106,8 @@ final class R93LocalStore {
             if(!R107SnapshotPolicy.fresh(j.getLong("at"),now,maxAge)||!HNVerifiedCache.safeForDisk(value,0)){
                 HNSealedFiles.erase(f);return null;
             }
+            // Derived for UI expiry, not a persisted authority or server response.
+            j.put("expiresAt",j.getLong("at")+maxAge);
             return j;
         }catch(Exception e){return null;}
     }
@@ -113,7 +118,9 @@ final class R93LocalStore {
         return HNNativeSession.isCurrent(ticket)&&j!=null?j.optJSONObject("value"):null;
     }
     static synchronized JSONObject display(Grant grant,String key){
-        if(grant==null||!grant.same(grant()))return null;
+        if(grant==null||!grant.same(grant())||key==null)return null;
+        if(grant.staff()&&(key.startsWith("report:")||key.startsWith("history:")))return null;
+        if(!grant.staff()&&key.startsWith("staff-report:"))return null;
         JSONObject result=read(grant.scope,"display:"+key);
         // A logout or cookie rotation can occur while encrypted data is read.
         // Recheck the local grant before exposing any previous-account data.
@@ -123,7 +130,63 @@ final class R93LocalStore {
         save(ticket,expectedGeneration,"transport:"+key,value);
     }
     static synchronized void saveDisplay(HNNativeSession.Ticket ticket,long expectedGeneration,String key,JSONObject value){
+        if(generation!=expectedGeneration||!HNNativeSession.isCurrent(ticket))return;
+        String scope=HNNativeSession.verifiedScope(ticket);
+        if(!validScope(scope))return;
+        boolean staff=scope.startsWith("staff\n");
+        if(staff&&(key.startsWith("report:")||key.startsWith("history:")))return;
+        if(!staff&&key.startsWith("staff-report:"))return;
         save(ticket,expectedGeneration,"display:"+key,value);
+        if(R107OfflineCatalog.allowed(key,staff))try{
+            if(read(scope,"display:"+key)==null)return;
+            List<String> previous=new ArrayList<>();
+            JSONObject entry=read(scope,"display:catalog");
+            JSONArray entries=entry==null?null:entry.getJSONObject("value").optJSONArray("slots");
+            if(entries!=null)for(int i=0;i<Math.min(entries.length(),R107OfflineCatalog.LIMIT);i++)previous.add(entries.optString(i));
+            List<String> next=R107OfflineCatalog.update(previous,key,staff);
+            save(ticket,expectedGeneration,"display:catalog",new JSONObject().put("slots",new JSONArray(next)));
+        }catch(Exception ignored){}
+    }
+    static synchronized List<String> savedSlots(Grant g,String prefix){
+        List<String> result=new ArrayList<>();
+        if(g==null||!g.same(grant())||prefix==null)return result;
+        if(!Arrays.asList("calendar:","members:","report:","staff-report:").contains(prefix))return result;
+        if((g.staff()&&prefix.equals("report:"))||(!g.staff()&&prefix.equals("staff-report:")))return result;
+        try{
+            JSONObject index=read(g.scope,"display:catalog");
+            JSONArray entries=index==null?null:index.getJSONObject("value").optJSONArray("slots");
+            if(entries!=null)for(int i=0;i<Math.min(entries.length(),R107OfflineCatalog.LIMIT);i++){
+                String key=entries.optString(i);
+                if(!key.startsWith(prefix)||!R107OfflineCatalog.allowed(key,g.staff()))continue;
+                String diskKey="display:"+key;
+                String id=slot(g.scope,diskKey);
+                File f=new File(dir,R107SnapshotPolicy.fileName(id,diskKey));
+                if(!f.isFile()&&R107SnapshotPolicy.longDisplay(diskKey))f=new File(dir,id+".bin");
+                if(f.isFile()&&R107SnapshotPolicy.fresh(f.lastModified(),System.currentTimeMillis(),R107SnapshotPolicy.fileAge(f.getName())))result.add(key);
+            }
+        }catch(Exception ignored){}
+        return g.same(grant())?result:new ArrayList<>();
+    }
+    // A member display row may link to an already saved owner history without storing a phone.
+    static synchronized String historyReference(HNNativeSession.Ticket ticket,String normalized){
+        String scope=HNNativeSession.verifiedScope(ticket);
+        if(!HNNativeSession.isCurrent(ticket)||!validScope(scope)||!scope.startsWith("owner\n")||normalized==null||!normalized.matches("[0-9]{7,15}"))return null;
+        try{return slot(scope,"display:history:"+normalized);}catch(Exception e){return null;}
+    }
+    static synchronized JSONObject historyByReference(Grant g,String reference){
+        if(g==null||g.staff()||!g.same(grant())||!R107OfflineCatalog.historyRef(reference)||dir==null)return null;
+        try{
+            File f=new File(dir,reference+".long.bin");
+            byte[] data=HNSealedFiles.read(f,ALIAS,reference);
+            if(data==null)return null;
+            JSONObject j=new JSONObject(new String(data,StandardCharsets.UTF_8));
+            // New-format record must explicitly bind its history type and account to the ciphertext.
+            if(!"owner-history".equals(j.optString("kind"))||!hash("hn-history-scope-v1:"+g.scope).equals(j.optString("scopeProof")))return null;
+            if(!R107SnapshotPolicy.fresh(j.getLong("at"),System.currentTimeMillis(),R107SnapshotPolicy.DISPLAY_AGE)||
+                !HNVerifiedCache.safeForDisk(j.getJSONObject("value"),0))return null;
+            j.put("expiresAt",j.getLong("at")+R107SnapshotPolicy.DISPLAY_AGE);
+            return g.same(grant())?j:null;
+        }catch(Exception e){return null;}
     }
     private static void save(HNNativeSession.Ticket ticket,long expectedGeneration,String key,JSONObject value){
         if(dir==null||generation!=expectedGeneration||!HNNativeSession.isCurrent(ticket))return;
@@ -131,10 +194,14 @@ final class R93LocalStore {
         try{
             if(!HNVerifiedCache.safeForDisk(value,0)){remove(ticket,key);return;}
             String id=slot(scope,key);File f=new File(dir,R107SnapshotPolicy.fileName(id,key));long now=System.currentTimeMillis();
-            byte[] raw=new JSONObject().put("at",now).put("value",value).toString().getBytes(StandardCharsets.UTF_8);
+            JSONObject envelope=new JSONObject().put("at",now).put("value",value);
+            boolean ownerHistory=scope.startsWith("owner\n")&&key.matches("display:history:[0-9]{7,15}");
+            if(ownerHistory)envelope.put("kind","owner-history").put("scopeProof",hash("hn-history-scope-v1:"+scope));
+            byte[] raw=envelope.toString().getBytes(StandardCharsets.UTF_8);
             if(raw.length>HNSealedFiles.MAX_BYTES){remove(ticket,key);return;}
             JSONObject prior=read(scope,key);
-            if(prior!=null&&f.isFile()&&now-prior.optLong("at")<3600000&&prior.getJSONObject("value").toString().equals(value.toString()))return;
+            if(prior!=null&&f.isFile()&&(!ownerHistory||"owner-history".equals(prior.optString("kind")))&&
+                now-prior.optLong("at")<3600000&&prior.getJSONObject("value").toString().equals(value.toString()))return;
             if(!HNNativeSession.isCurrent(ticket)||generation!=expectedGeneration)return;
             HNSealedFiles.write(f,ALIAS,id,raw);
             if(R107SnapshotPolicy.longDisplay(key))HNSealedFiles.erase(new File(dir,id+".bin"));

@@ -15,7 +15,7 @@ final class R107SnapshotPolicy {
     static final long LOCAL_BUDGET=TOTAL_BUDGET-VERIFIED_BUDGET;
     static final int LOCAL_COUNT=TOTAL_COUNT-VERIFIED_COUNT;
     static boolean longDisplay(String key){
-        return key!=null&&(key.equals("display:members")||key.startsWith("display:members:")||
+        return key!=null&&(key.equals("display:catalog")||key.equals("display:members")||key.startsWith("display:members:")||
             key.startsWith("display:report:")||key.startsWith("display:staff-report:")||key.startsWith("display:history:"));
     }
     static String fileName(String hashedKey,String key){

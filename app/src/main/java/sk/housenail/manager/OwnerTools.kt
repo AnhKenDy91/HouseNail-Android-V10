@@ -408,9 +408,19 @@ internal fun OwnerCustomerHistory(
             }
             val safe=JSONObject().put("label","•••• "+normalized.takeLast(4)).put("page",last).put("hasMore",hasNext)
                 .put("rows",safeRows)
-            listOf("total","arrived","checkedIn","noShows","cancelled").forEach{k->
-                val n=customer.opt(k) as? Number
-                if(n!=null&&n.toLong() in 0L..Int.MAX_VALUE.toLong())safe.put(k,n.toInt())
+            listOf("total","arrived","noShows","cancelled").forEach{k->
+                R107OfflineMember.nonnegative(customer,k)?.let{safe.put(k,it)}
+            }
+            val total=R107OfflineMember.nonnegative(customer,"total")
+            val arrived=R107OfflineMember.nonnegative(customer,"arrived")
+            val missed=R107OfflineMember.nonnegative(customer,"noShows")
+            val cancelled=R107OfflineMember.nonnegative(customer,"cancelled")
+            val checkedIn=R107OfflineMember.nonnegative(customer,"checkedIn")
+            if(total!=null&&arrived!=null&&missed!=null&&cancelled!=null&&checkedIn!=null&&
+                checkedIn>=arrived&&checkedIn.toLong()<=maxOf(0L,total.toLong()-missed-cancelled))
+                safe.put("checkedIn",checkedIn)
+            if(customer.optBoolean("ambiguous")!=true)customer.optJSONObject("card")?.let{card->
+                R107OfflineMember.nonnegative(card,"cycleVisits")?.takeIf{it<=6}?.let{safe.put("cycleVisits",it)}
             }
             R93LocalStore.saveDisplay(credential,disk,"history:"+normalized,safe)
             R93LocalStore.saveDisplay(credential,disk,"history:latest",safe)

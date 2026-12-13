@@ -1,0 +1,9 @@
+# R107 consolidated offline detail and regression candidate
+
+iOS reference 60350246e94e1cbf6723ffad9668432350e96bde, HNOfflineWorkspace, HNLocalSnapshotStore and HNStaffAssignmentSummaryR89. Android remains native Compose.
+
+- Encrypted account-scoped catalog exposes already saved days, periods and member pages. The catalog contains date/range/page keys only; existing hashed legacy records are still directly readable but get discovered after verified refresh. The existing byte/count quota and 24-hour secure-device grant remain. In-memory data stops displaying at its actual record expiry.
+- Owner report caches bounded, sanitized visit and assignment details plus validated attendance/accounting metrics. Older snapshots remain readable; missing fields display unavailable, not zero. Staff cannot read owner history/assignment snapshots.
+- Member rows use cycleVisits rather than cumulative points. Read-only card detail, masked last four digits, accent-insensitive lookup, and owner-only opaque history reference. No new raw phone, QR or card identifier is stored. Direct history requires a newly verified account-bound history envelope; old histories remain readable using the existing phone search. Conflicting contact fields do not produce a direct link.
+- History displays validated cumulative attendance, completed, cancelled, no-show and cycle counts; preserves existing live owner controls. No offline edits, changes to API, web, D1, or production artifacts.
+- New regression tests cover role-gated index, bounded retention keys, dates, range, deduplication and opaque references. Android compilation/device QA, PDF preflight, push permission/route checks and full side-by-side visual comparisons remain required; source changes alone are not proof of 100% parity. No release build or deployment.

@@ -37,9 +37,12 @@
     "app/src/main/java/sk/housenail/manager/R107OfflineReport.kt",
     "app/src/main/java/sk/housenail/manager/R107ProfessionalPrint.kt",
     "app/src/main/java/sk/housenail/manager/R107SnapshotPolicy.java",
-    "app/src/test/java/sk/housenail/manager/R107SnapshotPolicyTest.java"
+    "app/src/test/java/sk/housenail/manager/R107SnapshotPolicyTest.java",
+    "app/src/main/java/sk/housenail/manager/R107OfflineCatalog.java",
+    "app/src/main/java/sk/housenail/manager/R107OfflineMember.kt",
+    "app/src/test/java/sk/housenail/manager/R107OfflineCatalogTest.java"
   ],
-  "releaseStatus": "QA only; R107 press PDF/template and encrypted retention source parity increments; native compilation, PDF preflight and device QA required",
+  "releaseStatus": "QA only; R107 consolidated offline detail, report assignment/visit projections, catalog and professional print source candidates; native compile, PDF/device and visual QA required",
   "parityReference": {
     "repository": "AnhKenDy1991/HouseNailManager-V3",
     "commit": "60350246e94e1cbf6723ffad9668432350e96bde",

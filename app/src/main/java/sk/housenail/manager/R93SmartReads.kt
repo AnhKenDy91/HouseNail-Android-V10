@@ -133,9 +133,9 @@ internal object R93SmartReads {
             R93LocalStore.saveDisplay(req.credential,req.diskGeneration,"calendar:"+day,JSONObject().put("rows",array(safe)))
         }else if(action=="adminLoyaltyList"&&args.getInt(0) in 1..100&&args.optString(1).isBlank()){
             val page=args.getInt(0)
-            val safe=rows(value.getJSONArray("items")).map{row->JSONObject().put("name",row.optString("name"))
-                .put("points",row.optInt("points",-1)).put("totalVisits",row.optInt("totalVisits",-1))
-                .put("tier",row.optString("vipTier")).put("lockStatus",row.optString("lockStatus"))}
+            val safe=rows(value.getJSONArray("items")).map{row->
+                R107OfflineMember.project(row){phone->R93LocalStore.historyReference(req.credential,phone)}
+            }
             val snapshot=JSONObject().put("rows",array(safe)).put("total",value.getInt("total")).put("page",page)
                 .put("pageSize",value.getInt("pageSize"))
             R93LocalStore.saveDisplay(req.credential,req.diskGeneration,"members:"+page,snapshot)
