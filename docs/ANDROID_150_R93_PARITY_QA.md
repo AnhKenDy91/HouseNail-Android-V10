@@ -44,9 +44,13 @@ The IPA is not converted into an APK. Android remains native Kotlin/Compose, usi
 
 - Fixed the Kotlin generic SmartSync merge type mismatch reported by CI run 49073033056; rerun lint, tests and build to confirm.
 
+## Manual loyalty visit transaction update
+- Native manual visit uses the exact iOS R93 booking-version and request-ID argument order, plus the paper identifier when applicable. The install-local encrypted journal records only account hash and request ID, survives logout/cache clearing, and blocks further manual awards until a verified receipt or rejection tombstone closes the pending request.
+- Fresh card identity/issuance/total checks precede manual awards; strict result and reread validation follow them. Unassigned paper QR activation is shown only after a matching unused-stock inspection. Receipt/abandon behavior and crash/restart recovery still require backend staging tests.
+
 ## Release blockers / remaining parity work
 - Offline history/detail coverage, offline grant/UI lifecycle and durable SmartSync/report storage real-device verification. Native encrypted conditional cache and storage controls now implemented; still require device verification.
-- Durable write journal/idempotency/reconciliation, permission refresh, assignment/actual attendance real-device and staging verification, all booking mutation/error paths.
+- Other mutation reconciliation, manual-visit journal/receipt staging verification, permission refresh, assignment/actual attendance real-device and staging verification, all booking mutation/error paths.
 - Member detail/card visual and workflow parity (including account-linking and paper-card lifecycle), photo/camera device verification, scanner variants in paper-link flow, and exact member/QR visual and interaction parity.
 - Notification inbox and FCM routing/suppression, Smart Marketing staging and exact UI verification, settings pages and every iOS destination; full staff and owner report layouts, charts/export/reconciliation.
 - Side-by-side screenshots, accessibility/typography/theme comparison and native device functional regression for both roles. OS-native permission dialogs and system chrome may differ.

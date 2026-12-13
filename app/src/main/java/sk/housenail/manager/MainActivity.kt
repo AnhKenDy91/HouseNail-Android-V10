@@ -2352,17 +2352,27 @@ class MainActivity : ComponentActivity() {
         var feedback by remember(phone) { mutableStateOf("") }
         val visitLimit = if (staffAccount) 5 else 6
         var busy by remember(phone) { mutableStateOf(false) }
+        var visitRecovery by remember(phone,r93Session){mutableStateOf(true)}
+        var fresh by remember(phone,r93Session){mutableStateOf(false)}
+        val session=r93Session
         val scope = rememberCoroutineScope()
 
-        LaunchedEffect(phone, memberRefresh) {
+        LaunchedEffect(phone, memberRefresh,session) {
             busy = true
+            fresh=false
+            visitRecovery=withContext(Dispatchers.IO){R93VisitJournal.requiresRecovery()}
             unassignedPrinted = false
             try {
                 val results = withContext(Dispatchers.IO) {
                     api.callArray("adminLoyaltyFind", JSONArray().put(phone))
                 }
-                unassignedPrinted = results.length() == 0 && Regex("HNP[A-F0-9]{32}").matches(phone)
+                if(results.length()==0&&Regex("HNP[A-F0-9]{32}").matches(phone)){
+                    val stock=withContext(Dispatchers.IO){api.call("adminPrintedInspect",JSONArray().put(phone))}
+                    require(stock.optInt("version")==1&&stock.optString("code")==phone)
+                    unassignedPrinted=stock.optString("state")=="unused"
+                }
                 card = if (results.length() == 1) results.optJSONObject(0) else null
+                fresh=card?.let{it.optString("cardId").isNotBlank()&&it.optString("createdAt").let{v->v.isNotBlank()&&v!="null"}}==true&&authenticated&&session==r93Session
                 feedback = if (results.length() > 1) "Có nhiều thẻ trùng số. Hãy xử lý trên website." else if(unassignedPrinted) "QR in chưa gắn với hồ sơ khách." else if(results.length()==0) "Không tìm thấy thẻ." else ""
                 noShowCount = if (staffAccount) null else try {
                     val details = withContext(Dispatchers.IO) {
@@ -2370,55 +2380,122 @@ class MainActivity : ComponentActivity() {
                     }
                     details.optJSONObject(0)?.optInt("noShowCount")
                 } catch (_: Exception) { null }
-            } catch (e: Exception) {
-                card = null
+            } catch (e:kotlinx.coroutines.CancellationException){throw e}
+            catch (e:ApiClient.AuthException){openLogin()}
+            catch (e: Exception) {
+                fresh=false;card = null
                 feedback = e.message ?: "Không thể tải thông tin thẻ."
             } finally { busy = false }
         }
 
-        fun addVisit(reward: Boolean, additionalBookingID: String? = null, selectedBookingID: String? = null) {
-            val current = card ?: return
-            if (busy || actionLoading) return
-            val issuance = current.optString("createdAt", "")
-            if (issuance.isBlank() || issuance == "null") {
-                feedback = "Thiếu thông tin phát hành thẻ. Hãy tải lại thẻ trước khi tích điểm."
-                return
-            }
-            busy = true
-            feedback = ""
-            scope.launch {
-                try {
-                    val args = JSONArray().put(current.optString("cardId")).put(reward).put(count)
-                        .put(additionalBookingID != null)
-                        .put(additionalBookingID ?: selectedBookingID ?: "")
-                        .put(current.optInt("totalVisits"))
-                        .put(issuance)
-                    val result = withContext(Dispatchers.IO) { api.call("adminLoyaltyAddVisit", args) }
-                    if (result.optBoolean("bookingSelectionRequired")) {
-                        val choices = result.optJSONArray("choices") ?: JSONArray()
-                        bookingChoices = (0 until choices.length()).mapNotNull { choices.optJSONObject(it) }
-                        if (bookingChoices.isEmpty()) feedback = "Máy chủ yêu cầu chọn lịch nhưng không trả danh sách."
-                    } else if (result.optBoolean("confirmationRequired")) {
-                        confirmDuplicate = result
-                    } else {
-                        val verify = withContext(Dispatchers.IO) {
-                            api.callArray("adminLoyaltyFind", JSONArray().put(current.optString("cardId")))
-                        }
-                        val updated = if (verify.length() == 1) verify.optJSONObject(0) else null
-                        val before = current.optInt("totalVisits")
-                        val confirmed = result.optInt("visitCount", -1)
-                        if (updated == null || updated.optString("cardId") != current.optString("cardId") || updated.optString("createdAt") != current.optString("createdAt") || result.optString("cardId") != current.optString("cardId") || confirmed != count || result.optString("createdAt") != current.optString("createdAt") || result.optInt("transactionTotalVisits", result.optInt("totalVisits", -1)) != before + count || updated.optInt("totalVisits") < before + count) {
-                            feedback = "Máy chủ chưa xác nhận lượt tăng. Kiểm tra trên website trước khi thử lại."
-                        } else {
-                            card = updated
-                            memberRefresh++
-                            count = 1
-                            feedback = "Đã cộng $confirmed lượt. Tiến độ hiện tại " + updated.optInt("cycleVisits") + "/6."
-                        }
+        fun current(t:HNNativeSession.Ticket)=authenticated&&r93Session==session&&HNNativeSession.isCurrent(t)
+        fun recoverVisit(){
+            if(busy||actionLoading||!authenticated)return
+            busy=true;fresh=false;feedback=""
+            scope.launch{
+                var pending:R93VisitJournal.Pending?=null
+                try{
+                    val t=withContext(Dispatchers.IO){
+                        val ticket=HNNativeSession.current()
+                        api.verifiedSessionScope()
+                        check(HNNativeSession.isCurrent(ticket));ticket
                     }
-                } catch (e: Exception) {
-                    feedback = (e.message ?: "Chưa xác nhận được thao tác.") + " Kiểm tra lại trước khi thử lần nữa."
-                } finally { busy = false }
+                    val entry=withContext(Dispatchers.IO){R93VisitJournal.beginRecovery(t)}
+                    pending=entry
+                    if(entry==null){memberRefresh++;return@launch}
+                    var receipt=withContext(Dispatchers.IO){api.callForSession(t,"adminLoyaltyVisitReceipt",JSONArray().put(entry.requestId))}
+                    check(current(t))
+                    if(receipt.optString("state")=="unknown"){
+                        receipt=withContext(Dispatchers.IO){api.callForSession(t,"adminLoyaltyVisitAbandon",JSONArray().put(entry.requestId))}
+                        check(current(t))
+                    }
+                    val message=when(receipt.optString("state")){
+                        "committed"->{
+                            val r=receipt.getJSONObject("receipt")
+                            require(r.optString("requestId")==entry.requestId&&r.optString("cardId").isNotBlank()&&
+                                r.optString("createdAt").let{it.isNotBlank()&&it!="null"}&&r.optInt("visitCount",-1)>0)
+                            "Đã đối chiếu: giao dịch trước ghi "+r.getInt("visitCount")+" lượt. Không cộng lại."
+                        }
+                        "rejected"->"Đã đóng giao dịch trước chưa ghi điểm. Tải lại thẻ trước khi ghi mới."
+                        else->error("Chưa xác định được giao dịch. Không ghi thêm lượt.")
+                    }
+                    withContext(Dispatchers.IO){check(HNNativeSession.isCurrent(t));R93VisitJournal.finish(entry)}
+                    if(current(t)){count=1;bookingChoices=emptyList();confirmDuplicate=null;memberRefresh++;toast(message)}
+                }catch(e:kotlinx.coroutines.CancellationException){throw e}
+                catch(e:ApiClient.AuthException){openLogin()}
+                catch(e:Exception){feedback=e.message?:"Chưa đối chiếu được giao dịch."}
+                finally{R93VisitJournal.end(pending);visitRecovery=R93VisitJournal.requiresRecovery();busy=false}
+            }
+        }
+
+        fun addVisit(reward: Boolean, additionalBookingID: String? = null, selectedBookingID: String? = null, expectedBookingVersion:Int?=null) {
+            val currentCard=card?:return
+            if(busy||actionLoading||!authenticated||!fresh||visitRecovery||currentCard.optString("lockStatus")=="locked")return
+            val issuance=currentCard.optString("createdAt","")
+            val id=currentCard.optString("cardId")
+            val before=currentCard.optInt("totalVisits",-1)
+            val requested=count
+            val bookingID=additionalBookingID?:selectedBookingID
+            if(issuance.isBlank()||issuance=="null"||id.isBlank()||before<0||requested !in 1..visitLimit||
+                (bookingID!=null&&(bookingID.isBlank()||(expectedBookingVersion?:-1)<0))){
+                feedback="Hãy tải lại thẻ và phiên bản lịch trước khi tích điểm.";return
+            }
+            busy=true;fresh=false;feedback=""
+            scope.launch{
+                var pending:R93VisitJournal.Pending?=null
+                try{
+                    val t=withContext(Dispatchers.IO){
+                        val ticket=HNNativeSession.current()
+                        api.verifiedSessionScope()
+                        check(HNNativeSession.isCurrent(ticket));ticket
+                    }
+                    val entry=withContext(Dispatchers.IO){
+                        val lookup=api.callForSession(t,"adminLoyaltyFind",JSONArray().put(phone)).getJSONArray("_value")
+                        val verified=if(lookup.length()==1)lookup.getJSONObject(0)else error("Thẻ đã thay đổi.")
+                        require(verified.optString("cardId")==id&&verified.optString("createdAt")==issuance&&
+                            verified.optInt("totalVisits",-1)==before&&verified.optString("lockStatus")!="locked"){
+                            "Thẻ đã thay đổi. Tải lại trước khi ghi lượt."
+                        }
+                        R93VisitJournal.begin(t)
+                    }
+                    pending=entry;visitRecovery=true
+                    val args=JSONArray().put(id).put(reward).put(requested).put(additionalBookingID!=null)
+                        .put(bookingID?:"").put(before).put(issuance).put(expectedBookingVersion?:JSONObject.NULL).put(entry.requestId)
+                    if(Regex("HNP[A-F0-9]{32}").matches(phone))args.put(phone)
+                    val result=withContext(Dispatchers.IO){api.callForSession(t,"adminLoyaltyAddVisit",args)}
+                    check(current(t))
+                    if(result.optBoolean("bookingSelectionRequired")||result.optBoolean("confirmationRequired")){
+                        val status=withContext(Dispatchers.IO){api.callForSession(t,"adminLoyaltyVisitReceipt",JSONArray().put(entry.requestId))}
+                        check(current(t)&&status.optString("state")=="rejected"&&result.optInt("visitCount",-1)==requested)
+                        withContext(Dispatchers.IO){check(HNNativeSession.isCurrent(t));R93VisitJournal.finish(entry)}
+                        if(result.optBoolean("bookingSelectionRequired")){
+                            val choices=R93ReportReader.rows(result.getJSONArray("choices"))
+                            require(choices.isNotEmpty()&&choices.all{it.optString("id").isNotBlank()&&it.optInt("version",-1)>=0})
+                            bookingChoices=choices
+                        }else{
+                            require(result.optString("bookingId").isNotBlank()&&result.optInt("version",-1)>=0)
+                            confirmDuplicate=result
+                        }
+                        fresh=true
+                    }else{
+                        check(result.optString("requestId")==entry.requestId&&result.optString("cardId")==id&&
+                            result.optString("createdAt")==issuance&&result.optInt("visitCount",-1)==requested&&
+                            result.optInt("transactionTotalVisits",result.optInt("totalVisits",-1))==before+requested){
+                            "Chưa xác nhận được biên nhận. Đối chiếu trước khi ghi thêm."
+                        }
+                        val updated=withContext(Dispatchers.IO){
+                            val rows=api.callForSession(t,"adminLoyaltyFind",JSONArray().put(phone)).getJSONArray("_value")
+                            require(rows.length()==1)
+                            rows.getJSONObject(0)
+                        }
+                        check(current(t)&&updated.optString("cardId")==id&&updated.optString("createdAt")==issuance&&updated.optInt("totalVisits",-1)>=before+requested)
+                        withContext(Dispatchers.IO){check(HNNativeSession.isCurrent(t));R93VisitJournal.finish(entry)}
+                        if(current(t)){card=updated;count=1;memberRefresh++;reloadDay();toast("Đã cộng $requested lượt. Tiến độ hiện tại "+updated.optInt("cycleVisits")+"/6.")}
+                    }
+                }catch(e:kotlinx.coroutines.CancellationException){throw e}
+                catch(e:ApiClient.AuthException){openLogin()}
+                catch(e:Exception){fresh=false;feedback=(e.message?:"Chưa xác nhận được thao tác.")+" Tải lại hoặc đối chiếu trước khi ghi thêm."}
+                finally{R93VisitJournal.end(pending);visitRecovery=R93VisitJournal.requiresRecovery();busy=false}
             }
         }
 
@@ -2432,6 +2509,12 @@ class MainActivity : ComponentActivity() {
             if(busy) item { LinearProgressIndicator(Modifier.fillMaxWidth(), color=p.accent) }
             if(feedback.isNotBlank()) item { Text(feedback,fontSize=12.sp,
                 color=if(feedback.startsWith("Đã")) p.accent else MaterialTheme.colorScheme.error) }
+            if(visitRecovery) item { VIPPanel(p){
+                Text("Cần đối chiếu giao dịch tích điểm",fontWeight=FontWeight.Bold,color=p.ink)
+                Text("Không ghi thêm lượt khi chưa xác nhận giao dịch trước.",fontSize=12.sp,color=p.secondary)
+                Button(onClick={recoverVisit()},enabled=!busy&&!actionLoading,modifier=Modifier.fillMaxWidth()){Text("Đối chiếu giao dịch")}
+            }}
+            if(!fresh&&!busy&&!visitRecovery&&!unassignedPrinted) item { OutlinedButton(onClick={memberRefresh++}){Text("Tải lại thẻ")} }
             if (unassignedPrinted) item {
                 Button(onClick = { openSmartLink(phone) }, enabled = !busy) { Text("Ghép thẻ giấy bằng QR từ app khách") }
                 OutlinedButton(onClick = {
@@ -2467,7 +2550,7 @@ class MainActivity : ComponentActivity() {
                         Spacer(Modifier.height(12.dp))
                         Button(
                             onClick={ if(needsReward(c))confirmReward=true else addVisit(false) },
-                            modifier=Modifier.fillMaxWidth(), enabled=!busy&&c.optString("lockStatus")!="locked"
+                            modifier=Modifier.fillMaxWidth(), enabled=!busy&&!actionLoading&&fresh&&!visitRecovery&&c.optString("lockStatus")!="locked"
                         ){Text("Tích điểm +" + count)}
                     }
                 }
@@ -2550,8 +2633,9 @@ class MainActivity : ComponentActivity() {
             text={Text("Lịch này đã hoàn thành. Có chắc ghi thêm " + count + " lượt?")},
             confirmButton={TextButton(onClick={
                 val id=confirmDuplicate?.optString("bookingId")
+                val version=confirmDuplicate?.optInt("version",-1)
                 confirmDuplicate=null
-                if(!id.isNullOrBlank()) addVisit(card?.let(::needsReward)==true, additionalBookingID=id)
+                if(!id.isNullOrBlank()) addVisit(card?.let(::needsReward)==true, additionalBookingID=id,expectedBookingVersion=version)
                 else feedback="Máy chủ không trả mã lịch hợp lệ."
             }){Text("Ghi thêm lượt")}},
             dismissButton={TextButton(onClick={confirmDuplicate=null}){Text("Không ghi thêm")}})
@@ -2561,7 +2645,7 @@ class MainActivity : ComponentActivity() {
                 TextButton(onClick={
                     val id=choice.optString("id")
                     bookingChoices=emptyList()
-                    addVisit(card?.let(::needsReward)==true,selectedBookingID=id)
+                    addVisit(card?.let(::needsReward)==true,selectedBookingID=id,expectedBookingVersion=choice.optInt("version",-1))
                 }){Text(choice.optString("date")+" · "+choice.optString("time")+" · "+choice.optString("name"))}
             } }},
             confirmButton={TextButton(onClick={bookingChoices=emptyList()}){Text("Hủy")}})
