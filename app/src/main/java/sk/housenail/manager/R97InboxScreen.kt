@@ -116,7 +116,7 @@ internal fun R97InboxScreen(api:ApiClient,p:MainActivity.Palette,session:String,
     var generation by remember(session){mutableIntStateOf(0)}
     var busy by remember(session){mutableStateOf(false)}
     var error by remember(session){mutableStateOf<String?>(null)}
-    var confirmAll by remember(session){mutableStateOf(false)}
+    var confirmAll by remember(session){mutableStateOf<Pair<String,Long>?>(null)}
     var filter by remember(session){mutableStateOf("Tất cả")}
     var selected by remember(session){mutableStateOf<R97InboxPolicy.Route?>(null)}
     var detailBusy by remember(session){mutableStateOf(false)}
@@ -128,7 +128,7 @@ internal fun R97InboxScreen(api:ApiClient,p:MainActivity.Palette,session:String,
     var detailScope by remember(session){mutableStateOf<String?>(null)}
     val revision by R97SharedInboxReader.revision.collectAsState()
     fun clearDetail(){selected=null;detailBooking=null;detailCard=null;detailAt=-1L;detailNetwork=null;detailScope=null;detailError=null}
-    fun invalidate(){confirmedAt=-1L;checkedNetwork=null;confirmAll=false;clearDetail()}
+    fun invalidate(){confirmedAt=-1L;checkedNetwork=null;confirmAll=null;clearDetail()}
     fun current(now:Long):Boolean=page!=null&&ticket!=null&&HNNativeSession.isCurrent(ticket)&&
         lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)&&checkedNetwork!=null&&checkedNetwork==network(context)&&
         confirmedAt>=0&&now>=confirmedAt&&now-confirmedAt<=90_000L&&error==null
@@ -188,12 +188,12 @@ internal fun R97InboxScreen(api:ApiClient,p:MainActivity.Palette,session:String,
             coroutine.launch{refresh(replaceCursors=cursors+next)}
         }
     }
-    fun mark(all:Boolean,id:Long?=null){
+    fun mark(all:Boolean,id:Long?=null,expected:Pair<String,Long>?=null){
         val old=page?:return
         if(busy||!current(SystemClock.elapsedRealtime()))return
         if(!all&&old.items.none{it.id==id})return
-        val payload=JSONObject().put("scope",old.scope).put(if(all)"readThrough"else"readId",if(all)old.cursor else id)
-        if(all&&old.cursor<=0)return
+        if(all&&(expected==null||expected.first!=old.scope||expected.second<=0||expected.second>old.cursor))return
+        val payload=JSONObject().put("scope",old.scope).put(if(all)"readThrough"else"readId",if(all)expected?.second else id)
         coroutine.launch{refresh(payload,emptyList(),mutation=true)}
     }
     fun openNotice(item:R97InboxPolicy.Route){
@@ -234,7 +234,7 @@ internal fun R97InboxScreen(api:ApiClient,p:MainActivity.Palette,session:String,
                 if(busy&&displayed==null)LinearProgressIndicator(Modifier.fillMaxWidth())
                 error?.let{Text(it,color=MaterialTheme.colorScheme.error,fontSize=12.sp)}
                 Button(onClick={if(!busy){clearDetail();coroutine.launch{refresh(JSONObject(),emptyList())}}},enabled=!busy,modifier=Modifier.fillMaxWidth()){Text("Đồng bộ thông báo")}
-                OutlinedButton(onClick={confirmAll=true},enabled=fresh&&!busy&&(displayed?.unread?:0L)>0,modifier=Modifier.fillMaxWidth()){Text("Đánh dấu tất cả đã đọc")}
+                OutlinedButton(onClick={displayed?.let{confirmAll=it.scope to it.cursor}},enabled=fresh&&!busy&&(displayed?.unread?:0L)>0,modifier=Modifier.fillMaxWidth()){Text("Đánh dấu tất cả đã đọc")}
                 TextButton(onClick={legacy=true}){Text("Lịch sử cũ trên thiết bị")}
             }
         }
@@ -266,10 +266,12 @@ internal fun R97InboxScreen(api:ApiClient,p:MainActivity.Palette,session:String,
             }
         }
     }
-    if(confirmAll&&fresh)AlertDialog(onDismissRequest={confirmAll=false},title={Text("Đánh dấu tất cả đã đọc?")},
-        text={Text("Chỉ đánh dấu thông báo đã có trong bản xác nhận hiện tại.")},
-        confirmButton={TextButton(onClick={confirmAll=false;mark(true)}){Text("Xác nhận")}},
-        dismissButton={TextButton(onClick={confirmAll=false}){Text("Hủy")}})
+    confirmAll?.takeIf{fresh}?.let{expected->
+        AlertDialog(onDismissRequest={confirmAll=null},title={Text("Đánh dấu tất cả đã đọc?")},
+            text={Text("Chỉ đánh dấu thông báo đã có khi mở hộp xác nhận.")},
+            confirmButton={TextButton(onClick={confirmAll=null;mark(true,expected=expected)}){Text("Xác nhận")}},
+            dismissButton={TextButton(onClick={confirmAll=null}){Text("Hủy")}})
+    }
     selected?.let{item->
         AlertDialog(onDismissRequest={clearDetail()},title={Text(title(item.event))},text={
             Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
