@@ -186,7 +186,8 @@ class MainActivity : ComponentActivity() {
     private var reportAnchor by mutableStateOf(LocalDate.now(zone))
     private var reportCustom by mutableStateOf<Pair<LocalDate, LocalDate>?>(null)
     private var reportTab by mutableStateOf("Tổng quan")
-    private var pendingReportExport: String? = null
+    private data class PendingReportExport(val csv:String,val range:R93ParityPolicy.Range,val version:String,val ticket:HNNativeSession.Ticket,val session:String)
+    private var pendingReportExport: PendingReportExport? = null
     private var reportRows by mutableStateOf<List<JSONObject>>(emptyList())
     private var reportVisits by mutableStateOf<ServiceVisitSummary?>(null)
     private var r93FullReport by mutableStateOf<R93ReportReader.Entry?>(null)
@@ -731,22 +732,29 @@ class MainActivity : ComponentActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode == 4104) {
-            val csv = pendingReportExport
+            val pending = pendingReportExport
             pendingReportExport = null
             val uri = data?.data
-            if (resultCode == Activity.RESULT_OK && uri != null && csv != null && authenticated && !staffAccount) {
+            if (resultCode == Activity.RESULT_OK && uri != null && pending != null && authenticated && !staffAccount &&
+                pending.session==r93Session&&HNNativeSession.isCurrent(pending.ticket)) {
                 lifecycleScope.launch {
                     try {
-                        withContext(Dispatchers.IO) {
-                            check(api.verifyOwnerSession() == "owner")
-                            requireNotNull(contentResolver.openOutputStream(uri, "wt")).use {
-                                it.write(csv.toByteArray(Charsets.UTF_8))
+                        val verified=withContext(Dispatchers.IO){
+                            check(HNNativeSession.isCurrent(pending.ticket)&&api.verifyOwnerSession()=="owner")
+                            r93ReportReader.read(pending.range,force=true)
+                        }
+                        check(pending.session==r93Session&&authenticated&&!staffAccount&&HNNativeSession.isCurrent(pending.ticket))
+                        if(verified.version!=pending.version){toast("Báo cáo đã thay đổi. Hãy xuất lại bản mới.");reportRefresh++;return@launch}
+                        withContext(Dispatchers.IO){
+                            check(HNNativeSession.isCurrent(pending.ticket))
+                            requireNotNull(contentResolver.openOutputStream(uri,"wt")).use{out->
+                                check(HNNativeSession.isCurrent(pending.ticket))
+                                out.write(pending.csv.toByteArray(Charsets.UTF_8))
                             }
                         }
                         toast("Đã xuất báo cáo CSV.")
-                    } catch (_: Exception) {
-                        toast("Chưa xuất được báo cáo.")
-                    }
+                    }catch(e:kotlinx.coroutines.CancellationException){throw e}
+                    catch(_:Exception){toast("Chưa xuất được báo cáo. Hãy xác minh lại dữ liệu.")}
                 }
             }
             return
@@ -3131,6 +3139,9 @@ class MainActivity : ComponentActivity() {
 
     private fun exportReport128(summary: ServiceVisitSummary, bookings: List<JSONObject>) {
         if (!reportCurrent() || reportBusy || pendingReportExport != null) return
+        val ticket=reportConfirmedTicket?:return
+        val entry=r93FullReport?:return
+        if(summary!==reportVisits||entry.range.from.toString()!=summary.from||entry.range.to.toString()!=summary.to)return
         val rows = mutableListOf(
             listOf("HouseNail", summary.from, summary.to),
             listOf("Tổng lượt phục vụ", "Qua đặt lịch", "Đến trực tiếp", "Tổng đặt lịch", "Khách quay lại"),
@@ -3160,7 +3171,8 @@ class MainActivity : ComponentActivity() {
             rows.add(listOf(day, booked.size.toString(), via.toString(), (served.size - via).toString(),
                 served.size.toString(), booked.count { it.noShow() && !it.cancelled() }.toString()))
         }
-        pendingReportExport = "\uFEFF" + rows.joinToString("\r\n") { row -> row.joinToString(",") { Manager128Policy.csvCell(it) } }
+        val csv="\uFEFF"+rows.joinToString("\r\n"){row->row.joinToString(","){Manager128Policy.csvCell(it)}}
+        pendingReportExport=PendingReportExport(csv,entry.range,entry.version,ticket,r93Session)
         try {
             startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
