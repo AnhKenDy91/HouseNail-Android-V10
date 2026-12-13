@@ -90,6 +90,8 @@ class MainActivity : ComponentActivity() {
     private val dayFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.US)
 
     private var authenticated by mutableStateOf(false)
+    private var offlineCandidate by mutableStateOf<R93LocalStore.Grant?>(null)
+    private var offlineAccess by mutableStateOf<R93LocalStore.Grant?>(null)
     private var loginInFlight = false
     private var sessionCheckGeneration = 0
     private var feedbackMessage by mutableStateOf<String?>(null)
@@ -290,6 +292,8 @@ class MainActivity : ComponentActivity() {
 
     private fun verifySession() {
         if(loginInFlight) return
+        offlineCandidate=null
+        offlineAccess=null
         val generation=++sessionCheckGeneration
         actionLoading = true
         lifecycleScope.launch(Dispatchers.IO) {
@@ -312,7 +316,15 @@ class MainActivity : ComponentActivity() {
                 withContext(Dispatchers.Main) { if(generation==sessionCheckGeneration) openLogin() }
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
             catch (e: Exception) {
-                withContext(Dispatchers.Main) { if(generation==sessionCheckGeneration) toast(e.message ?: "Không kết nối được máy chủ.") }
+                val connectivity=e is java.net.UnknownHostException||e is java.net.ConnectException||
+                    e is java.net.SocketTimeoutException||e is java.net.NoRouteToHostException
+                val grant=if(connectivity)R93LocalStore.grant() else {R93LocalStore.invalidateGrant();null}
+                withContext(Dispatchers.Main) {
+                    if(generation==sessionCheckGeneration){
+                        offlineCandidate=grant
+                        if(grant==null)toast("Không xác minh được phiên. Kiểm tra mạng và thử lại.")
+                    }
+                }
             } finally {
                 withContext(Dispatchers.Main) { if(generation==sessionCheckGeneration) actionLoading = false }
             }
@@ -513,6 +525,8 @@ class MainActivity : ComponentActivity() {
     private fun openLogin() {
         if(loginInFlight) return
         loginInFlight=true
+        offlineCandidate=null
+        offlineAccess=null
         sessionCheckGeneration++
         actionLoading=false
         feedbackMessage=null
@@ -521,6 +535,8 @@ class MainActivity : ComponentActivity() {
         authenticated = false
         HNNativeSession.invalidate()
         R93SmartReads.clear()
+        R93LocalStore.invalidateGrant()
+        R93LocalStore.clearData()
         HNVerifiedCache.clear()
         editorRequestGeneration++
         editorOpen = false
@@ -789,6 +805,8 @@ class MainActivity : ComponentActivity() {
             Surface(Modifier.fillMaxSize(), color = p.paper) {
                 if (lockEnabled && !deviceUnlocked) {
                     DeviceLockScreen(p)
+                } else if (!authenticated && offlineAccess!=null) {
+                    R93OfflineScreen(p,offlineAccess!!,{offlineAccess=null},{offlineAccess=null;verifySession()})
                 } else if (!authenticated) {
                     LoginWaiting(p)
                 } else {
@@ -889,6 +907,20 @@ class MainActivity : ComponentActivity() {
                     Text("Đang khôi phục đăng nhập…", color = p.secondary)
                 } else {
                     Button(onClick={verifySession()}) { Text("Kiểm tra phiên") }
+                    if(offlineCandidate!=null) {
+                        OutlinedButton(onClick={
+                            val expected=offlineCandidate
+                            requestDeviceAuthentication {
+                                lifecycleScope.launch {
+                                    val actual=withContext(Dispatchers.IO){R93LocalStore.grant()}
+                                    if(!authenticated&&!loginInFlight&&expected!=null&&actual!=null&&expected.same(actual)){
+                                        offlineAccess=actual
+                                    }else{offlineCandidate=null;toast("Phiên xem ngoại tuyến không còn hiệu lực.")}
+                                }
+                            }
+                        }) { Text("Mở dữ liệu đã lưu · chỉ xem") }
+                        Text("Cần xác thực thiết bị. Không thể đặt lịch, tích điểm hay sửa dữ liệu khi ngoại tuyến.",fontSize=12.sp,color=p.secondary,modifier=Modifier.padding(horizontal=24.dp),textAlign=TextAlign.Center)
+                    }
                     TextButton(onClick={openLogin()}) { Text("Đăng nhập") }
                 }
             }
@@ -3259,7 +3291,7 @@ class MainActivity : ComponentActivity() {
         val scope=rememberCoroutineScope()
         val session=r93Session
         LaunchedEffect(session,refresh,lastSync) {
-            summary=withContext(Dispatchers.IO){HNVerifiedCache.summary()}
+            summary=withContext(Dispatchers.IO){val a=HNVerifiedCache.summary();val b=R93LocalStore.summary();longArrayOf(a[0]+b[0],a[1]+b[1],maxOf(a[2],b[2]))}
         }
         LazyColumn(contentPadding=PaddingValues(16.dp),verticalArrangement=Arrangement.spacedBy(16.dp)){
             item {
@@ -3325,7 +3357,7 @@ class MainActivity : ComponentActivity() {
                 confirmClear=false;busy=true
                 scope.launch{
                     try{
-                        withContext(Dispatchers.IO){R93SmartReads.clear();HNVerifiedCache.clear()}
+                        withContext(Dispatchers.IO){R93SmartReads.clear();R93LocalStore.clearData();HNVerifiedCache.clear()}
                         if(authenticated&&r93Session==session){refresh++;message="Đã dọn bộ nhớ đệm. Dữ liệu máy chủ không bị xóa."}
                     }finally{busy=false}
                 }
@@ -3394,6 +3426,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        offlineAccess=null
         if (lockEnabled) deviceUnlocked = false
         super.onStop()
     }
@@ -4733,6 +4766,7 @@ class MainActivity : ComponentActivity() {
 
     private fun logout() {
         if(!authenticated) return
+        offlineCandidate=null;offlineAccess=null
         sessionCheckGeneration++
         r93Session = UUID.randomUUID().toString()
         feedbackMessage=null

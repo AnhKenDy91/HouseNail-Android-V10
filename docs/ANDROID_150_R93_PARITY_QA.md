@@ -38,8 +38,14 @@ The IPA is not converted into an APK. Android remains native Kotlin/Compose, usi
 - Full report includes accounting and assignment metrics and permits actual-attendance confirmation with booking version, completedAt, expectedRevision, and requestId. A result always requires a report refresh before another write. No change to loyalty points is inferred.
 - Corrected the availability connectivity-state lint failure without suppressing lint.
 
+## Durable transport and display storage
+- Exact SmartSync row tags and fully validated owner-report bundles are persisted as encrypted, bounded, account-scoped candidates when their contents pass secret-field checks. Online reads still require current server confirmation. Separate sanitized display snapshots contain only calendar names/times/services/status, the first unfiltered member page, and the most recent owner report totals.
+- A device-local credential-bound 24-hour offline grant is recorded only following verified owner/staff session checks on a secure device. Offline UI is a separate read-only workspace opened after a connectivity failure and device authentication; locks on backgrounding and checks grant validity every second. Never use its data for mutations. Calendar, first member page, and latest owner report totals are supported; not yet the complete iOS offline history/detail workspace.
+
+- Fixed the Kotlin generic SmartSync merge type mismatch reported by CI run 49073033056; rerun lint, tests and build to confirm.
+
 ## Release blockers / remaining parity work
-- Durable SmartSync row-tag persistence, offline display grants, durable report snapshot persistence and complete lifecycle/session invalidation equivalence. Native encrypted conditional cache and storage controls now implemented; still require device verification.
+- Offline history/detail coverage, offline grant/UI lifecycle and durable SmartSync/report storage real-device verification. Native encrypted conditional cache and storage controls now implemented; still require device verification.
 - Durable write journal/idempotency/reconciliation, permission refresh, assignment/actual attendance real-device and staging verification, all booking mutation/error paths.
 - Member detail/card visual and workflow parity (including account-linking and paper-card lifecycle), photo/camera device verification, scanner variants in paper-link flow, and exact member/QR visual and interaction parity.
 - Notification inbox and FCM routing/suppression, Smart Marketing staging and exact UI verification, settings pages and every iOS destination; full staff and owner report layouts, charts/export/reconciliation.

@@ -5,5 +5,6 @@ public final class HouseNailApplication extends android.app.Application {
         super.onCreate();
         HNNativeSession.initialize(this);
         HNVerifiedCache.initialize(this);
+        R93LocalStore.initialize(this);
     }
 }

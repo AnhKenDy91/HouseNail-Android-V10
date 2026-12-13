@@ -17,8 +17,9 @@ internal class R93ReportReader(private val api: ApiClient) {
     private fun ownerRead(action: String, args: JSONArray): JSONObject {
         val scope = api.verifiedSessionScope()
         check(scope.startsWith("owner\n")) { "Chỉ chủ tiệm được xem báo cáo." }
-        val result = api.call(action, args)
-        check(api.verifiedSessionScope() == scope) { "Phiên đã thay đổi. Hãy tải lại." }
+        val ticket=HNNativeSession.current()
+        val result = api.callForSession(ticket,action,args)
+        check(HNNativeSession.isCurrent(ticket)&&api.verifiedSessionScope() == scope) { "Phiên đã thay đổi. Hãy tải lại." }
         return result
     }
     private data class Cached(val credential: HNNativeSession.Ticket, val identity: String, val entry: Entry, val full: String)
@@ -29,9 +30,16 @@ internal class R93ReportReader(private val api: ApiClient) {
         check(identity.startsWith("owner\n")&&HNNativeSession.isCurrent(credential)){"Chỉ chủ tiệm được xem báo cáo."}
         cache.entries.removeAll{!HNNativeSession.isCurrent(it.value.credential)||it.value.identity!=identity}
         val from=range.from.toString();val to=range.to.toString()
-        val prior=cache[range]
+        val diskGeneration=R93LocalStore.generation()
+        val key="report:"+from+":"+to
+        val prior=cache[range]?:runCatching{
+            val saved=R93LocalStore.transport(credential,key)?:return@runCatching null
+            val full=saved.getJSONObject("bundle")
+            val checked=validate(full,range)
+            Cached(credential,identity,checked,full.toString())
+        }.getOrNull()
         fun current():Boolean=HNNativeSession.isCurrent(credential)&&api.verifiedSessionScope()==identity
-        fun load(known:String?):JSONObject=api.call("adminBusinessReportBundle",JSONArray().put(from).put(to).put(known?:JSONObject.NULL))
+        fun load(known:String?):JSONObject=api.callForSession(credential,"adminBusinessReportBundle",JSONArray().put(from).put(to).put(known?:JSONObject.NULL))
         var bundle=load(prior?.entry?.version)
         check(current()){"Phiên báo cáo đã thay đổi."}
         if(bundle.opt("unchanged")==true){
@@ -40,7 +48,7 @@ internal class R93ReportReader(private val api: ApiClient) {
                 // Revalidate the original complete response before returning a fresh result.
                 bundle=JSONObject(prior.full)
             }else{
-                cache.remove(range);bundle=load(null)
+                cache.remove(range);R93LocalStore.discardTransport(credential,diskGeneration,key);bundle=load(null)
                 check(current()){"Phiên báo cáo đã thay đổi."}
             }
         }
@@ -51,6 +59,11 @@ internal class R93ReportReader(private val api: ApiClient) {
             cache.remove(range);cache[range]=Cached(credential,identity,value,full)
             while(cache.size>3)cache.remove(cache.keys.first())
         }else cache.remove(range)
+        R93LocalStore.saveTransport(credential,diskGeneration,key,JSONObject().put("bundle",bundle))
+        val metrics=JSONObject().put("from",from).put("to",to).put("visits",value.visits.size)
+            .put("bookings",value.bookings.size).put("completed",value.bookings.count{category(it)=="Hoàn thành"})
+            .put("direct",value.visits.count{it.optString("source")!="booking"})
+        R93LocalStore.saveDisplay(credential,diskGeneration,"report:latest",metrics)
         return value
     }
     fun previous(range: R93ParityPolicy.Range): Int {

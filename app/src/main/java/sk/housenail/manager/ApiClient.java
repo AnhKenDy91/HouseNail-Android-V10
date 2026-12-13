@@ -30,6 +30,7 @@ final class ApiClient {
         }
         String scope = role + "\n" + ((String)email).trim().toLowerCase(Locale.ROOT);
         HNNativeSession.verify(ticket, scope);
+        R93LocalStore.verified(ticket,scope);
         return scope;
     }
 
@@ -66,6 +67,8 @@ final class ApiClient {
     boolean logoutOwnerSession() {
         HNNativeSession.Ticket ticket = HNNativeSession.detachForLogout();
         HNVerifiedCache.clear();
+        R93LocalStore.invalidateGrant();
+        R93LocalStore.clearData();
         if (ticket == null) return false;
         HttpURLConnection conn = null;
         try {

@@ -10,7 +10,7 @@ internal object R93DeltaPolicy {
     data class Upsert<T>(val tag:String,val row:T)
     private fun validTag(tag:String)=tag.matches(Regex("[0-9a-f]{32}"))
     private fun validTags(tags:List<String>)=tags.size<=1000&&tags.all(::validTag)&&tags.distinct().size==tags.size
-    fun <T> merge(version:Int,unchanged:Boolean,order:List<String>?,upserts:List<Upsert<T>>?,
+    fun <T:Any> merge(version:Int,unchanged:Boolean,order:List<String>?,upserts:List<Upsert<T>>?,
         prior:Snapshot<T>?,identify:(T)->String):Snapshot<T>?{
         if(version!=1)return null
         if(prior!=null&&(!validTags(prior.tags)||prior.tags.size!=prior.rows.size))return null
@@ -39,7 +39,7 @@ internal object R93DeltaPolicy {
  */
 internal object R93SmartReads {
     private data class Cached(val credential:HNNativeSession.Ticket,val snapshot:R93DeltaPolicy.Snapshot<String>)
-    private data class Request(val credential:HNNativeSession.Ticket,val key:String,val serial:Long,val generation:Long,val prior:R93DeltaPolicy.Snapshot<String>?)
+    private data class Request(val credential:HNNativeSession.Ticket,val key:String,val serial:Long,val generation:Long,val diskGeneration:Long,val prior:R93DeltaPolicy.Snapshot<String>?)
     private val cache=linkedMapOf<String,Cached>()
     private val latest=mutableMapOf<String,Long>()
     private var generation=0L
@@ -51,14 +51,24 @@ internal object R93SmartReads {
         val key=action+"\n"+args.toString()
         val serial=++counter
         latest[key]=serial
-        return Request(credential,key,serial,generation,cache[key]?.snapshot)
+        val diskGeneration=R93LocalStore.generation()
+        val prior=cache[key]?.snapshot?:runCatching{
+            val value=R93LocalStore.transport(credential,"delta:"+key)?:return@runCatching null
+            val tags=strings(value.getJSONArray("tags"));val rows=rows(value.getJSONArray("rows")).map{it.toString()}
+            require(tags.size==rows.size&&tags.size<=1000&&tags.all{it.matches(Regex("[0-9a-f]{32}"))}&&tags.distinct().size==tags.size)
+            R93DeltaPolicy.Snapshot(tags,rows)
+        }.getOrNull()
+        return Request(credential,key,serial,generation,diskGeneration,prior)
     }
     @Synchronized private fun current(r:Request)=r.generation==generation&&latest[r.key]==r.serial&&HNNativeSession.isCurrent(r.credential)
     @Synchronized private fun save(r:Request,value:R93DeltaPolicy.Snapshot<String>?){
         if(!current(r))return
         cache.remove(r.key)
+        if(value==null)R93LocalStore.discardTransport(r.credential,r.diskGeneration,"delta:"+r.key)
         if(value!=null&&value.rows.sumOf{it.toByteArray(Charsets.UTF_8).size.toLong()}<=1_100_000L){
             cache[r.key]=Cached(r.credential,value)
+            val disk=JSONObject().put("tags",JSONArray(value.tags)).put("rows",array(value.rows.map{JSONObject(it)}))
+            R93LocalStore.saveTransport(r.credential,r.diskGeneration,"delta:"+r.key,disk)
             while(cache.size>19||cache.values.sumOf{it.snapshot.rows.sumOf{row->row.toByteArray(Charsets.UTF_8).size.toLong()}}>8*1024*1024L)cache.remove(cache.keys.first())
         }
     }
@@ -105,6 +115,23 @@ internal object R93SmartReads {
         "adminBookingConfig"->catalog(j)
         else->error("Unsupported action")
     }
+    private fun display(req:Request,action:String,args:JSONArray,value:JSONObject):JSONObject{
+        if(!current(req))return value
+        if(action=="adminList"&&args.getString(0)==args.getString(1)){
+            val day=args.getString(0)
+            val safe=rows(value.getJSONArray("_value")).map{row->JSONObject()
+                .put("id",row.getString("id")).put("date",day).put("time",row.optString("time"))
+                .put("endTime",row.optString("endTime")).put("service",row.optString("service"))
+                .put("name",row.optString("name")).put("category",R93ReportReader.category(row))
+                .put("localSnapshotOnly",true)}
+            R93LocalStore.saveDisplay(req.credential,req.diskGeneration,"calendar:"+day,JSONObject().put("rows",array(safe)))
+        }else if(action=="adminLoyaltyList"&&args.getInt(0)==1&&args.optString(1).isBlank()){
+            val safe=rows(value.getJSONArray("items")).map{row->JSONObject().put("name",row.optString("name"))
+                .put("points",row.optInt("points",-1)).put("totalVisits",row.optInt("totalVisits",-1))}
+            R93LocalStore.saveDisplay(req.credential,req.diskGeneration,"members",JSONObject().put("rows",array(safe)).put("total",value.getInt("total")))
+        }
+        return value
+    }
     fun read(api:ApiClient,action:String,args:JSONArray):JSONObject{
         require(action in setOf("adminList","adminLoyaltyList","adminBookingConfig"))
         val req=begin(action,args)
@@ -114,7 +141,7 @@ internal object R93SmartReads {
             check(HNNativeSession.isCurrent(req.credential))
             if(!wire.has("smartSyncVersion")){
                 save(req,null)
-                return legacy(action,args,wire)
+                return display(req,action,args,legacy(action,args,wire))
             }
             // Only parsing/merge failures retry as full reads, never auth or transport errors.
             val merged=runCatching{
@@ -134,12 +161,12 @@ internal object R93SmartReads {
             if(merged!=null){
                 check(HNNativeSession.isCurrent(req.credential))
                 save(req,merged.first)
-                return merged.second
+                return display(req,action,args,merged.second)
             }
             save(req,null)
             val full=api.callForSession(req.credential,action,args)
             check(HNNativeSession.isCurrent(req.credential))
-            return legacy(action,args,full)
+            return display(req,action,args,legacy(action,args,full))
         }finally{end(req)}
     }
     fun calendar(api:ApiClient,from:String,to:String):JSONArray=read(api,"adminList",JSONArray().put(from).put(to)).getJSONArray("_value")
