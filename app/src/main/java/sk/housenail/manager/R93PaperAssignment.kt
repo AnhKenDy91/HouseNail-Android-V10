@@ -40,7 +40,7 @@ internal object R93PaperReads {
     // retry the write or accept a different card/issuance after an error.
     fun reconcile(api:ApiClient,ticket:HNNativeSession.Ticket,paper:String,
                   expectedID:String,expectedIssuance:String?,newGuestName:String?,
-                  scope:String):String? {
+                  scope:String):R93PaperPolicy.IssuedPaper? {
         check(HNNativeSession.isCurrent(ticket)&&api.verifiedSessionScope()==scope)
         val observed=inspect(api,ticket,paper)
         if(observed.state!="active"||observed.cardId!=expectedID||
@@ -54,7 +54,7 @@ internal object R93PaperReads {
             linked.paperString("cardId"),linked.paperString("createdAt"),linked.paperFlag("locked"),
             active?.paperOptional("linkedAt"),linked.paperOptional("name"))
         check(HNNativeSession.isCurrent(ticket)&&api.verifiedSessionScope()==scope)
-        return if(verified)expectedID else null
+        return if(verified)R93PaperPolicy.IssuedPaper(paper,expectedID,issued) else null
     }
 
     fun inspect(api:ApiClient,ticket:HNNativeSession.Ticket,paper:String):Stock{
@@ -107,7 +107,7 @@ internal object R93PaperReads {
 @Composable
 internal fun R93PaperAssignment(api:ApiClient,p:MainActivity.Palette,paper:String,digitalCode:String?,session:String,lifecycle:Lifecycle,
     identify:(String)->String?,normalize:(String)->String?,scanDigital:()->Unit,photoDigital:()->Unit,
-    clearDigital:()->Unit,onSmartLink:()->Unit,onAssigned:(String)->Unit,onLogin:()->Unit){
+    clearDigital:()->Unit,onSmartLink:()->Unit,onAssigned:(R93PaperPolicy.IssuedPaper)->Unit,onLogin:()->Unit){
     val scope=rememberCoroutineScope()
     val credential=remember(session,paper){runCatching{HNNativeSession.current()}.getOrNull()}
     var foreground by remember(session,paper){mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))}
@@ -152,6 +152,11 @@ internal fun R93PaperAssignment(api:ApiClient,p:MainActivity.Palette,paper:Strin
             val found=withContext(Dispatchers.IO){R93PaperReads.inspect(api,t,paper)}
             check(current(t)&&foreground)
             stock=found;stockAt=started;clock=SystemClock.elapsedRealtime()
+            val issued=R93PaperPolicy.issued(found,paper)
+            if(issued!=null&&clock-started in 0L..120_000L){
+                withContext(Dispatchers.IO){check(current(t)&&api.verifiedSessionScope()==identity&&current(t))}
+                if(foreground&&current(t)){onAssigned(issued);return@LaunchedEffect}
+            }
             if(R93PaperPolicy.unused(found,paper)&&digitalCode!=null){
                 mode="digital"
                 val at=SystemClock.elapsedRealtime()
@@ -199,7 +204,7 @@ internal fun R93PaperAssignment(api:ApiClient,p:MainActivity.Palette,paper:Strin
         scope.launch{
             try{
                 val identity=verified(t)
-                val id=withContext(Dispatchers.IO){
+                val assigned=withContext(Dispatchers.IO){
                     val wantedID=if(which=="guest")checkNotNull(g).let{it.cardId?:it.phone} else checkNotNull(d).cardId
                     val wantedIssuance=if(which=="guest")checkNotNull(g).createdAt else checkNotNull(d).createdAt
                     val newGuestName=if(which=="guest"&&g?.state=="new")label else null
@@ -232,14 +237,14 @@ internal fun R93PaperAssignment(api:ApiClient,p:MainActivity.Palette,paper:Strin
                     val result=R93PaperReads.inspect(api,t,paper)
                     check(result.state=="active"&&result.cardId==expectedId&&result.createdAt==expectedCreated&&
                         current(t)&&api.verifiedSessionScope()==identity)
-                    expectedId
+                    R93PaperPolicy.IssuedPaper(paper,expectedId,expectedCreated)
                     }catch(original:Exception){
                         if(original is CancellationException||original is ApiClient.AuthException)throw original
                         R93PaperReads.reconcile(api,t,paper,wantedID,wantedIssuance,newGuestName,identity)
                             ?:throw original
                     }
                 }
-                if(current(t)&&foreground){onAssigned(id)}
+                if(current(t)&&foreground){onAssigned(assigned)}
                 else message="Đã nhận phản hồi. Quét lại QR để mở hồ sơ."
             }catch(e:CancellationException){throw e}
             catch(e:ApiClient.AuthException){onLogin()}
@@ -257,8 +262,8 @@ internal fun R93PaperAssignment(api:ApiClient,p:MainActivity.Palette,paper:Strin
                 if(busy)LinearProgressIndicator(Modifier.fillMaxWidth())
                 message?.let{Text(it,color=p.secondary,fontSize=13.sp)}
                 TextButton(onClick={clearDigital();refresh++},enabled=enabled){Text("Kiểm tra lại thẻ")}
-                val card=stock?.takeIf{it.state=="active"}?.cardId
-                if(card!=null)Button(onClick={onAssigned(card)},enabled=enabled&&clock-stockAt in 0L..120_000L,modifier=Modifier.fillMaxWidth()){Text("Mở hồ sơ tích điểm")}
+                val issued=R93PaperPolicy.issued(stock,paper)
+                if(issued!=null)Button(onClick={onAssigned(issued)},enabled=enabled&&clock-stockAt in 0L..120_000L,modifier=Modifier.fillMaxWidth()){Text("Mở hồ sơ tích điểm")}
                 if(stock?.state=="unused"&&!stockFresh)Text("Kết quả kiểm tra đã hết hạn. Hãy kiểm tra lại.",fontSize=12.sp,color=p.secondary)
             }
         }

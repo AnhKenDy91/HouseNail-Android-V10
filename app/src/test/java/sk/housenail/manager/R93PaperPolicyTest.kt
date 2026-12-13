@@ -23,6 +23,30 @@ class R93PaperPolicyTest {
         assertFalse(R93PaperPolicy.guestReceipt(old,phone,"new",paper,false,false,"guest",1))
         assertFalse(R93PaperPolicy.guestReceipt(old,phone,"old",paper,true,false,"guest",1))
     }
+    @Test fun ordinaryPaperScanRoutesUnusedStockToAssignment(){
+        val unused=R93PaperPolicy.Stock(paper,"unused",null,null)
+        assertEquals(R93PaperPolicy.ScanRoute.ASSIGN,R93PaperPolicy.scanRoute(unused,paper,null))
+        val expected=R93PaperPolicy.IssuedPaper(paper,phone,"issued")
+        assertEquals(R93PaperPolicy.ScanRoute.BLOCK,R93PaperPolicy.scanRoute(unused,paper,expected))
+        for(state in listOf("locked","retired","unknown","missing")){
+            assertEquals(R93PaperPolicy.ScanRoute.BLOCK,R93PaperPolicy.scanRoute(unused.copy(state=state),paper,null))
+        }
+        assertEquals(R93PaperPolicy.ScanRoute.BLOCK,R93PaperPolicy.scanRoute(unused,"HNP"+"B".repeat(32),null))
+    }
+    @Test fun activationRaceRequiresAnExactFreshIssuance(){
+        val active=R93PaperPolicy.Stock(paper,"active",phone,"issued")
+        val expected=R93PaperPolicy.IssuedPaper(paper,phone,"issued")
+        assertEquals(expected,R93PaperPolicy.issued(active,paper))
+        assertEquals(R93PaperPolicy.ScanRoute.REREAD_ACTIVE,R93PaperPolicy.scanRoute(active,paper,null))
+        assertEquals(R93PaperPolicy.ScanRoute.REREAD_ACTIVE,R93PaperPolicy.scanRoute(active,paper,expected))
+        assertEquals(R93PaperPolicy.ScanRoute.BLOCK,R93PaperPolicy.scanRoute(active.copy(createdAt="other"),paper,expected))
+        assertEquals(R93PaperPolicy.ScanRoute.BLOCK,R93PaperPolicy.scanRoute(active.copy(cardId=null),paper,null))
+        assertEquals(R93PaperPolicy.ScanRoute.BLOCK,R93PaperPolicy.scanRoute(active.copy(createdAt="null"),paper,null))
+        assertTrue(R93PaperPolicy.matchesIssued(expected,paper,phone,"issued"))
+        assertFalse(R93PaperPolicy.matchesIssued(expected,paper,"another","issued"))
+        assertFalse(R93PaperPolicy.matchesIssued(expected,paper,phone,"other"))
+        assertFalse(R93PaperPolicy.matchesIssued(expected,"HNP"+"B".repeat(32),phone,"issued"))
+    }
     @Test fun paperLifecycleDoesNotReplaceActiveQr(){
         val unlinked=R93PaperPolicy.LinkState(phone,"issued",false,null,2)
         val linked=unlinked.copy(active=paper)

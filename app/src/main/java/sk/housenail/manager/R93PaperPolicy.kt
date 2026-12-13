@@ -3,6 +3,22 @@ package sk.housenail.manager
 /** Identity and issuance checks for the R63/R93 paper assignment contract. */
 internal object R93PaperPolicy {
     data class Stock(val code:String,val state:String,val cardId:String?,val createdAt:String?)
+    data class IssuedPaper(val paper:String,val cardId:String,val createdAt:String)
+    enum class ScanRoute { ASSIGN, REREAD_ACTIVE, BLOCK }
+    fun issued(stock:Stock?,paper:String):IssuedPaper?{
+        if(stock==null||stock.code!=paper||Manager128Policy.paperCode(paper)!=paper||stock.state!="active"||
+            !validIdentity(stock.cardId)||!validIdentity(stock.createdAt))return null
+        return IssuedPaper(paper,checkNotNull(stock.cardId),checkNotNull(stock.createdAt))
+    }
+    fun matchesIssued(expected:IssuedPaper,paper:String,cardId:String?,createdAt:String?):Boolean =
+        Manager128Policy.paperCode(paper)==paper&&expected.paper==paper&&
+            validIdentity(cardId)&&validIdentity(createdAt)&&expected.cardId==cardId&&expected.createdAt==createdAt
+    fun scanRoute(stock:Stock,paper:String,expected:IssuedPaper?):ScanRoute{
+        if(unused(stock,paper)&&expected==null)return ScanRoute.ASSIGN
+        val active=issued(stock,paper)
+        if(active!=null&&(expected==null||expected==active))return ScanRoute.REREAD_ACTIVE
+        return ScanRoute.BLOCK
+    }
     data class Guest(val code:String,val phone:String,val state:String,val phoneVerified:Boolean,
         val registrationSupported:Boolean,val cardId:String?,val createdAt:String?,val name:String?,
         val cycle:Int?,val total:Int?)

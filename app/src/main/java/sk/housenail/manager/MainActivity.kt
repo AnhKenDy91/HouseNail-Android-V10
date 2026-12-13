@@ -168,6 +168,21 @@ class MainActivity : ComponentActivity() {
     private var screen by mutableStateOf("main")
     private var printedCodeToBind by mutableStateOf<String?>(null)
     private var printedDigitalScan by mutableStateOf<String?>(null)
+    private var paperHandoff by mutableStateOf<R93PaperPolicy.IssuedPaper?>(null)
+    private fun openPaperAssignment(paper:String){
+        if(!authenticated||!deviceUnlocked||Manager128Policy.paperCode(paper)!=paper)return
+        paperHandoff=null
+        smartPaper=null;smartProof=null;printedDigitalScan=null;printedCodeToBind=paper
+        selectedMember=null;selectedBooking=null
+        tab=3;screen="printed-cards"
+    }
+    private fun openAssignedPaper(issued:R93PaperPolicy.IssuedPaper){
+        if(!authenticated||!deviceUnlocked||!R93PaperPolicy.matchesIssued(issued,issued.paper,issued.cardId,issued.createdAt))return
+        paperHandoff=issued
+        printedCodeToBind=null;printedDigitalScan=null;smartPaper=null;smartProof=null
+        screen="main";selectedBooking=null;selectedMember=issued.paper;tab=3
+        memberRefresh++;loadMembers()
+    }
     private var memberPaperScan by mutableStateOf<Pair<String,String>?>(null)
     private var smartPaper by mutableStateOf<String?>(null)
     private var smartProof by mutableStateOf<String?>(null)
@@ -685,7 +700,7 @@ class MainActivity : ComponentActivity() {
         editorPhone = ""
         editorEmail = ""
         editorNote = ""
-        printedCodeToBind = null; printedDigitalScan=null;memberPaperScan=null
+        printedCodeToBind = null; printedDigitalScan=null;memberPaperScan=null;paperHandoff=null
         smartPaper = null
         smartProof = null
         qrPurpose = "member"
@@ -916,7 +931,7 @@ class MainActivity : ComponentActivity() {
             else -> {
                 val phone = memberIdentifier(raw)
                 if (phone == null) toast("Mã QR không hợp lệ.")
-                else { selectedMember = phone; tab = 3 }
+                else { paperHandoff=null;selectedBooking=null;screen="main";selectedMember = phone; tab = 3 }
             }
         }
     }
@@ -1039,12 +1054,7 @@ class MainActivity : ComponentActivity() {
                                     { smartProof = null; startQrPhoto("paper") },
                                     { smartProof = null; startQrPhoto("proof") },
                                     { smartProof = null },
-                                    { id ->
-                                        smartPaper = null; smartProof = null
-                                        screen = "main"; selectedMember = id; tab = 3
-                                        memberRefresh++; loadMembers()
-                                        toast("Ghép thẻ thành công. Điểm hiện có được giữ nguyên.")
-                                    }, ::openLogin
+                                    ::openAssignedPaper, ::openLogin
                                 )
                                 !staffAccount && screen == "staff-activity" -> StaffActivity128(api, ::openLogin)
                                 screen == "printed-cards" && printedCodeToBind?.let(Manager128Policy::paperCode)!=null ->
@@ -1053,7 +1063,7 @@ class MainActivity : ComponentActivity() {
                                         {printedDigitalScan=null;startQr("assignment-digital")},
                                         {printedDigitalScan=null;startQrPhoto("assignment-digital")},
                                         {printedDigitalScan=null},{openSmartLink(printedCodeToBind)},
-                                        {id->screen="main";printedCodeToBind=null;printedDigitalScan=null;selectedMember=id;tab=3;memberRefresh++;loadMembers();toast("Đã xác nhận trạng thái thẻ giấy.")},::openLogin)
+                                        ::openAssignedPaper,::openLogin)
                                 !staffAccount && screen == "printed-cards" ->
                                     PrintedCards(api,::memberIdentifier,
                                         {paper->printedDigitalScan=null;printedCodeToBind=paper},
@@ -1154,9 +1164,11 @@ class MainActivity : ComponentActivity() {
     private fun V10TopBar(p: Palette) {
         val title = when {
             selectedBooking != null -> "Chi tiết lịch"
+            selectedMember?.let(Manager128Policy::paperCode)!=null -> "Thẻ giấy HouseNail"
             selectedMember != null -> "Thẻ khách"
             screen == "smart-printed-link" -> "Ghép thẻ giấy"
             screen == "staff-activity" -> "Nhật ký nhân viên"
+            screen == "printed-cards" && printedCodeToBind!=null -> "Kích hoạt thẻ giấy"
             screen == "printed-cards" -> "Thẻ QR in sẵn"
             screen == "reports" -> if(reportSelected==null)"Báo cáo tuần · tháng · năm" else reportSelected!!
             screen == "insights" -> if(insightSelected==null)"Khách hàng 360°" else insightSelected!!
@@ -2634,7 +2646,6 @@ class MainActivity : ComponentActivity() {
         var showPaperManagement by remember(phone,r93Session){mutableStateOf(false)}
         var confirmDuplicate by remember(phone) { mutableStateOf<JSONObject?>(null) }
         var bookingChoices by remember(phone) { mutableStateOf<List<JSONObject>>(emptyList()) }
-        var unassignedPrinted by remember(phone) { mutableStateOf(false) }
         var feedback by remember(phone) { mutableStateOf("") }
         val visitLimit = if (staffAccount) 5 else 6
         var busy by remember(phone) { mutableStateOf(false) }
@@ -2657,22 +2668,48 @@ class MainActivity : ComponentActivity() {
             confirmVisit=false;confirmReward=false;confirmLock=false;confirmDelete=null;confirmDuplicate=null;bookingChoices=emptyList()
             fresh=false
             visitRecovery=withContext(Dispatchers.IO){R93VisitJournal.requiresRecovery()}
-            unassignedPrinted = false
             try {
-                val results = withContext(Dispatchers.IO) {
+                val expected=paperHandoff?.takeIf{it.paper==phone}
+                val paper=Manager128Policy.paperCode(phone)
+                val (results,stock,ticket)=withContext(Dispatchers.IO) {
                     val ticket=HNNativeSession.current()
                     val identity=api.verifiedSessionScope()
                     check(HNNativeSession.isCurrent(ticket))
-                    val result=api.callForSession(ticket,"adminLoyaltyFind",JSONArray().put(phone)).getJSONArray("_value")
+                    var result=api.callForSession(ticket,"adminLoyaltyFind",JSONArray().put(phone)).getJSONArray("_value")
+                    var stock:R93PaperPolicy.Stock?=null
+                    if(result.length()==0&&paper!=null){
+                        val inspected=R93PaperReads.inspect(api,ticket,paper)
+                        stock=inspected
+                        if(R93PaperPolicy.scanRoute(inspected,paper,expected)==R93PaperPolicy.ScanRoute.REREAD_ACTIVE){
+                            val issued=checkNotNull(R93PaperPolicy.issued(inspected,paper))
+                            result=api.callForSession(ticket,"adminLoyaltyFind",JSONArray().put(paper)).getJSONArray("_value")
+                            require(result.length()==1&&R93PaperPolicy.matchesIssued(issued,paper,
+                                result.getJSONObject(0).opt("cardId") as? String,result.getJSONObject(0).opt("createdAt") as? String)){
+                                "Thẻ vừa thay đổi. Tải lại QR để mở đúng hồ sơ."
+                            }
+                        }
+                    }
+                    if(expected!=null){
+                        require(result.length()==1&&R93PaperPolicy.matchesIssued(expected,phone,
+                            result.getJSONObject(0).opt("cardId") as? String,result.getJSONObject(0).opt("createdAt") as? String)){
+                            "Chưa mở được đúng hồ sơ vừa xác nhận. Tải lại thẻ; không kích hoạt lần nữa."
+                        }
+                    }
                     check(HNNativeSession.isCurrent(ticket)&&api.verifiedSessionScope()==identity&&HNNativeSession.isCurrent(ticket))
-                    result
+                    Triple(result,stock,ticket)
                 }
-                if(results.length()==0&&Regex("HNP[A-F0-9]{32}").matches(phone)){
-                    val stock=withContext(Dispatchers.IO){api.call("adminPrintedInspect",JSONArray().put(phone))}
-                    require(stock.optInt("version")==1&&stock.optString("code")==phone)
-                    unassignedPrinted=stock.optString("state")=="unused"
+                if(!authenticated||session!=r93Session||selectedMember!=phone||!HNNativeSession.isCurrent(ticket))return@LaunchedEffect
+                if(results.length()==0&&paper!=null&&stock!=null&&
+                    R93PaperPolicy.scanRoute(stock,paper,expected)==R93PaperPolicy.ScanRoute.ASSIGN){
+                    card=null;retainedPreview=null;fresh=false;noShowCount=null;feedback=""
+                    openPaperAssignment(paper)
+                    return@LaunchedEffect
                 }
                 val found=if(results.length()==1)results.getJSONObject(0) else null
+                if(expected!=null&&found!=null&&paperHandoff==expected){
+                    paperHandoff=null
+                    toast("Đã xác nhận thẻ giấy và mở đúng hồ sơ khách.")
+                }
                 val prior=card?:retainedPreview
                 if(found!=null&&prior!=null&&R96MemberQrPolicy.sameIssuance(
                     found.opt("cardId") as? String,found.opt("createdAt") as? String,found.opt("digitalQr") as? String,
@@ -2683,7 +2720,17 @@ class MainActivity : ComponentActivity() {
                 if(card?.toString()!=found?.toString())card=found
                 retainedPreview=null
                 fresh=card?.let{it.optString("cardId").isNotBlank()&&it.optString("createdAt").let{v->v.isNotBlank()&&v!="null"}}==true&&authenticated&&session==r93Session
-                feedback = if (results.length() > 1) "Có nhiều thẻ trùng số. Hãy xử lý trên website." else if(unassignedPrinted) "QR in chưa gắn với hồ sơ khách." else if(results.length()==0) "Không tìm thấy thẻ." else ""
+                feedback = when {
+                    results.length()>1 -> "Có nhiều thẻ trùng số. Hãy xử lý trên website."
+                    results.length()==0&&stock!=null -> when(stock.state){
+                        "locked" -> "Thẻ giấy đang khóa. Hãy liên hệ chủ tiệm."
+                        "retired" -> "Thẻ giấy đã thu hồi. Hãy quét thẻ đang hoạt động."
+                        "active" -> "Chưa xác nhận được hồ sơ của thẻ. Tải lại trước khi thao tác."
+                        else -> "QR giấy không còn hợp lệ hoặc không thuộc lô HouseNail."
+                    }
+                    results.length()==0 -> "Không tìm thấy thẻ."
+                    else -> ""
+                }
                 noShowCount = if (staffAccount) null else try {
                     val details = withContext(Dispatchers.IO) {
                         api.callArray("adminNoShowCustomerInfo", JSONArray().put(JSONArray().put(phone)))
@@ -2697,7 +2744,9 @@ class MainActivity : ComponentActivity() {
             catch (e: Exception) {
                 retainedPreview=if(e is java.io.IOException&&authenticated&&session==r93Session&&HNNativeSession.hasVerifiedIdentity())card?:retainedPreview else null
                 fresh=false;card=null;noShowCount=null;showPaperManagement=false
-                feedback = "Chưa xác minh được thẻ. Hãy kiểm tra kết nối và tải lại."
+                feedback = if(paperHandoff?.paper==phone)
+                    "Chưa mở được hồ sơ vừa xác nhận. Tải lại thẻ; không kích hoạt lần nữa."
+                    else "Chưa xác minh được thẻ. Hãy kiểm tra kết nối và tải lại."
             } finally { busy = false }
         }
 
@@ -2899,12 +2948,8 @@ class MainActivity : ComponentActivity() {
                 Text("Không ghi thêm lượt khi chưa xác nhận giao dịch trước.",fontSize=12.sp,color=p.secondary)
                 Button(onClick={recoverVisit()},enabled=!busy&&!actionLoading,modifier=Modifier.fillMaxWidth()){Text("Đối chiếu giao dịch")}
             }}
-            if(!fresh&&!busy&&!visitRecovery&&!unassignedPrinted) item { OutlinedButton(onClick={memberRefresh++}){Text("Tải lại thẻ")} }
-            if (unassignedPrinted) item {
-                Button(onClick = { openSmartLink(phone) }, enabled = !busy) { Text("Ghép thẻ giấy bằng QR từ app khách") }
-                OutlinedButton(onClick = {
-                    printedCodeToBind = phone; printedDigitalScan=null; selectedMember = null; screen = "printed-cards"
-                }, enabled = !busy) { Text("Gắn mã vừa quét bằng số điện thoại") }
+            if(!fresh&&!busy&&!visitRecovery) item {
+                OutlinedButton(onClick={memberRefresh++},modifier=Modifier.fillMaxWidth()){Text("Tải lại thẻ")}
             }
             if(card==null)retainedPreview?.let{preview->
                 item {

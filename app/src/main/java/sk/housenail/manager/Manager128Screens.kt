@@ -201,7 +201,7 @@ internal fun SmartPrintedLink128(
     api: ApiClient, paper: String?, token: String?,
     scanPaper: () -> Unit, scanToken: () -> Unit,
     photoPaper: () -> Unit, photoToken: () -> Unit, clearToken: () -> Unit,
-    onAssigned: (String) -> Unit, onLogin: () -> Unit
+    onAssigned: (R93PaperPolicy.IssuedPaper) -> Unit, onLogin: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
     val credential=remember(paper,token){runCatching{HNNativeSession.current()}.getOrNull()}
@@ -280,7 +280,7 @@ internal fun SmartPrintedLink128(
                                 }
                                 check(credential?.let(HNNativeSession::isCurrent)==true)
                                 clearToken()
-                                onAssigned(selected.cardId)
+                                onAssigned(R93PaperPolicy.IssuedPaper(code,selected.cardId,selected.createdAt))
                             } catch (e: CancellationException) { throw e }
                             catch (_: ApiClient.AuthException) { onLogin() }
                             catch (_: Exception) {

@@ -1,7 +1,7 @@
 name: HouseNail Android R107 audit QA
 on:
   workflow_dispatch:
-  # Source changes alone never start a build. A change to this QA audit
+  # R107 paper scan regression: source changes alone never start a build. A change to this QA audit
   # workflow may start one isolated audit on the canonical QA branch.
   push:
     branches:
