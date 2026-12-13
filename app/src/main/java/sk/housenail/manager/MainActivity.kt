@@ -394,6 +394,8 @@ class MainActivity : ComponentActivity() {
                     if (staffAccount) HouseNailTodayWidget.clear(this@MainActivity)
                     authenticated = true
                     BookingAlerts.start(this@MainActivity, staffAccount)
+                    // Cold-start notification routes wait for a verified account.
+                    handleBookingAlert(intent)
                     BookingAlerts.requestPermissionIfNeeded(this@MainActivity)
                     lifecycleScope.launch(Dispatchers.IO) {
                         try { BookingAlerts.checkNow(this@MainActivity) } catch (_: Exception) {}
@@ -733,15 +735,32 @@ class MainActivity : ComponentActivity() {
         bookingSearch = ""
         bookingFilter = "Cần phục vụ"
         screen = "main"
-        tab = if (pendingAlertBookingId != null || intent.action == HouseNailTodayWidget.OPEN_TODAY) 1 else 0
+        pendingAlertBookingId=null
+        clearAlertIntent(intent)
+        tab = if (intent.action == HouseNailTodayWidget.OPEN_TODAY) 1 else 0
         HouseNailTodayWidget.clear(this)
         BookingAlerts.markLoggedOut(this)
         startActivityForResult(Intent(this, LoginActivity::class.java), 4101)
     }
 
+    private fun clearAlertIntent(next:Intent?){
+        next?.removeExtra("hn_open_manager_inbox")
+        next?.removeExtra("hn_from_booking_alert")
+        next?.removeExtra("hn_alert_scope")
+        next?.removeExtra("hn_booking_date")
+        next?.removeExtra("hn_booking_id")
+    }
     private fun handleBookingAlert(next: Intent?) {
+        val fromNotice=next?.getBooleanExtra("hn_open_manager_inbox",false)==true||
+            next?.getBooleanExtra("hn_from_booking_alert",false)==true
+        if(fromNotice){
+            if(!authenticated)return
+            if(!BookingAlerts.matchesCurrentAlert(this,next?.getStringExtra("hn_alert_scope"))){
+                clearAlertIntent(next);return
+            }
+        }
         if(next?.getBooleanExtra("hn_open_manager_inbox",false)==true){
-            next.removeExtra("hn_open_manager_inbox")
+            clearAlertIntent(next)
             pendingAlertBookingId=null;selectedBooking=null;selectedMember=null
             screen="inbox"
             return
@@ -770,7 +789,7 @@ class MainActivity : ComponentActivity() {
         screen = "main"
         selectedBooking = null
         selectedMember = null
-        next.removeExtra("hn_from_booking_alert")
+        clearAlertIntent(next)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -3823,7 +3842,10 @@ class MainActivity : ComponentActivity() {
                     LabelLine(p,"Số bản lưu còn hiệu lực",data?.get(1)?.toString()?:"—")
                     val at=data?.get(2)?.takeIf{it>0L}
                     LabelLine(p,"Lưu gần nhất",at?.let{java.time.Instant.ofEpochMilli(it).atZone(zone).format(DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm"))}?:"—")
-                    Text("Bộ nhớ đệm được mã hóa trên thiết bị, phân theo tài khoản. Máy chủ xác nhận phiên bản trước khi tái sử dụng. Giờ trống và mọi thay đổi cần xác nhận trực tuyến.",color=p.secondary,fontSize=12.sp)
+                    LabelLine(p,"Giới hạn lưu trữ","64 MB · 256 bản lưu")
+                    LabelLine(p,"Lịch và dữ liệu xác minh","Tối đa 7 ngày")
+                    LabelLine(p,"Báo cáo, thẻ và lịch sử","Tối đa 30 ngày")
+                    Text("Bộ nhớ đệm được mã hóa và phân theo tài khoản. Khi mất mạng, phiên xem chỉ đọc có hiệu lực tối đa 24 giờ kể từ lần xác minh. Giờ trống và mọi thay đổi cần xác nhận trực tuyến.",color=p.secondary,fontSize=12.sp)
                 }
             }
             item {

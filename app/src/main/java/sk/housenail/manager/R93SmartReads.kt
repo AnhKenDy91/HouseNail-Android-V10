@@ -120,7 +120,7 @@ internal object R93SmartReads {
         "adminBookingConfig"->catalog(j)
         else->error("Unsupported action")
     }
-    private fun display(req:Request,action:String,args:JSONArray,value:JSONObject):JSONObject{
+    @Synchronized private fun display(req:Request,action:String,args:JSONArray,value:JSONObject):JSONObject{
         checkScope(req)
         if(!current(req))return value
         if(action=="adminList"&&args.getString(0)==args.getString(1)){

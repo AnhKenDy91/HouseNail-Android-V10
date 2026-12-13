@@ -79,6 +79,11 @@ object BookingAlerts {
         ticket?.let{HNNativeSession.verifiedScope(it)}?.let(R96NotificationScopePolicy::digest)
     private fun activeScope(context:Context,ticket:HNNativeSession.Ticket?):Boolean =
         R96NotificationScopePolicy.matches(digest(ticket),prefs(context).getString(KEY_ACTIVE_SCOPE,null))
+    /** Notification intents carry a digest, never an identity or credential. */
+    fun matchesCurrentAlert(context:Context,expected:String?):Boolean {
+        val t=currentTicket()?:return false
+        return loggedIn(context)&&activeScope(context,t)&&R96NotificationScopePolicy.matches(digest(t),expected)
+    }
     private val grantQueue = Executors.newSingleThreadExecutor()
     private val grantGeneration = AtomicLong(0)
     private val scanGeneration=AtomicLong(0)
@@ -162,6 +167,7 @@ object BookingAlerts {
             clearGrant(ctx)
             R93InboxStore.clear(ctx)
             R93NoticeBaseline.clear(ctx)
+            NotificationManagerCompat.from(ctx).cancelAll()
             p.edit().remove(KEY_SEEN).remove(KEY_CHANGE_SEEN).remove(KEY_PRIMED).apply()
         }
         p.edit().putBoolean(KEY_ACTIVE,true).putBoolean(KEY_STAFF,staff).putString(KEY_ACTIVE_SCOPE,scope).apply()
@@ -298,10 +304,10 @@ object BookingAlerts {
             seen.add(id)
         }
         p.edit().putStringSet(KEY_SEEN, seen).putBoolean(KEY_PRIMED, true).apply()
-        // Record all verified new events; limit system notification bursts only.
-        for(item in fresh) R93InboxStore.record(context,ticket,item,"new")
-        // Limit bursts after a long absence and avoid repeat alerts from future scans.
-        for (item in fresh.takeLast(5)) {
+        // Push and polling use the same durable identity. A duplicate already in
+        // the local inbox is not posted again even if a scan baseline was rebuilt.
+        val recorded=fresh.filter{R93InboxStore.record(context,ticket,it,"new")}
+        for (item in recorded.takeLast(5)) {
             if(generation!=grantGeneration.get()||!HNNativeSession.isCurrent(ticket))break
             post(
                 context,
@@ -313,9 +319,9 @@ object BookingAlerts {
                 false
             )
         }
-        if (fresh.size > 5 && generation==grantGeneration.get() && HNNativeSession.isCurrent(ticket)) {
+        if (recorded.size > 5 && generation==grantGeneration.get() && HNNativeSession.isCurrent(ticket)) {
             post(context, "summary_" + System.currentTimeMillis(), "", "",
-                (fresh.size - 5).toString() + " lịch mới khác", "", true)
+                (recorded.size - 5).toString() + " lịch mới khác", "", true)
         }
     }
 
@@ -331,7 +337,14 @@ object BookingAlerts {
                 if(generation!=grantGeneration.get()||!HNNativeSession.isCurrent(ticket))return@execute
                 ApiClient().verifiedSessionScope()
                 if(generation!=grantGeneration.get()||!HNNativeSession.isCurrent(ticket)||!fcmServerRegistered(ctx))return@execute
-                if(!id.startsWith("fcm_test_")){R97SharedInboxReader.signal();checkNow(ctx);return@execute}
+                if(!id.startsWith("fcm_test_")){
+                    // A first silent polling baseline must not swallow a current,
+                    // authoritative new-booking push. Never trust FCM display fields.
+                    val matched=try{verifiedNewHint(ctx,ticket,generation,id)}catch(_:Exception){false}
+                    R97SharedInboxReader.signal()
+                    if(!matched)checkNow(ctx)
+                    return@execute
+                }
                 val p=prefs(ctx)
                 val seen=p.getStringSet(KEY_SEEN,emptySet())?.toMutableSet()?:mutableSetOf()
                 if(seen.add(id)){
@@ -341,6 +354,35 @@ object BookingAlerts {
                 }
             }catch(_:Exception){/* Periodic verified polling remains available. */}
         }
+    }
+
+    private fun verifiedNewHint(context:Context,ticket:HNNativeSession.Ticket,generation:Long,id:String):Boolean {
+        if(generation!=grantGeneration.get()||!HNNativeSession.isCurrent(ticket)||!fcmServerRegistered(context))return false
+        val api=ApiClient()
+        val page=R97SharedInboxReader.read(api,ticket)?:return false
+        val now=System.currentTimeMillis()/1000
+        val event=page.items.singleOrNull{
+            it.event=="new"&&it.bookingId==id&&!it.read&&R107ParityGuard.recentEvent(it.createdAt,now)
+        }?:return false
+        val booking=R97SharedInboxReader.booking(api,ticket,event)?:return false
+        if(!R107ParityGuard.sameNewBooking(id,event.bookingId,event.date,booking.optString("id"),
+                booking.optString("date"),booking.optString("status"),booking.opt("localSnapshotOnly")==true))return false
+        synchronized(this){
+            if(generation!=grantGeneration.get()||!HNNativeSession.isCurrent(ticket)||!activeScope(context,ticket)||
+                !fcmServerRegistered(context))return false
+            val recorded=R93InboxStore.record(context,ticket,booking,"new")
+            if(recorded){
+                val p=prefs(context)
+                val seen=p.getStringSet(KEY_SEEN,emptySet())?.toMutableSet()?:mutableSetOf()
+                seen.add(id)
+                p.edit().putStringSet(KEY_SEEN,seen).apply()
+                if(canNotify(context)&&HNNativeSession.isCurrent(ticket)&&generation==grantGeneration.get())
+                    post(context,id,booking.optString("date"),booking.optString("time"),
+                        booking.optString("name"),booking.optString("service"),false)
+            }
+        }
+        // Already recorded is also handled; don't create another OS alert.
+        return true
     }
 
     /** A member push is only a hint; no member credentials arrive through FCM. */
@@ -439,6 +481,8 @@ object BookingAlerts {
         name: String, service: String, summary: Boolean, event: String = "new"
     ) {
         if (!canNotify(context)) return
+        val account=digest(currentTicket())?:return
+        if(!matchesCurrentAlert(context,account))return
         createChannel(context)
         val title = when {
             summary -> "HouseNail · Nhiều lịch hẹn mới"
@@ -452,6 +496,7 @@ object BookingAlerts {
                 .filter { it.isNotBlank() }.joinToString(" · ")
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra("hn_alert_scope",account)
             if(event=="member_card_created")putExtra("hn_open_manager_inbox",true)
             else{
                 putExtra("hn_from_booking_alert",true)
@@ -459,7 +504,7 @@ object BookingAlerts {
                 putExtra("hn_booking_id",id)
             }
         }
-        val notificationId = "$event:$id".hashCode() and Int.MAX_VALUE
+        val notificationId = "$account:$event:$id".hashCode() and Int.MAX_VALUE
         val pi = PendingIntent.getActivity(
             context, notificationId, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE

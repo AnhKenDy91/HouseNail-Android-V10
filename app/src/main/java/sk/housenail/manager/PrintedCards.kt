@@ -58,9 +58,13 @@ internal fun PrintedCards(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val preferences = remember { context.getSharedPreferences("printed_batches", Context.MODE_PRIVATE) }
-    var quantity by rememberSaveable { mutableStateOf(preferences.getInt("pending_count", 100).toString()) }
-    var code by remember { mutableStateOf("") }
     val ticket=remember{runCatching{HNNativeSession.current()}.getOrNull()}
+    val ownerKey=remember(ticket){R107ParityGuard.printOwnerKey(ticket?.let{HNNativeSession.verifiedScope(it)})}
+    val pendingPrefs=remember(ownerKey){ownerKey?.let{context.getSharedPreferences("printed_batches_owner_"+it,Context.MODE_PRIVATE)}}
+    var quantity by rememberSaveable(ownerKey){mutableStateOf((pendingPrefs?.getInt("pending_count",100)?:100).toString())}
+    var legacyReviewed by remember(ownerKey){mutableStateOf(pendingPrefs?.getBoolean("legacy_reviewed",false)==true)}
+    val legacyPending=preferences.contains("pending_id")
+    var code by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
     var lots by remember { mutableStateOf<List<PrintLot>>(emptyList()) }
@@ -90,7 +94,9 @@ internal fun PrintedCards(
     }
     fun ownerTicket():HNNativeSession.Ticket{
         val t=ticket?:throw ApiClient.AuthException()
-        check(HNNativeSession.isCurrent(t)&&api.verifiedSessionScope().startsWith("owner\n")&&HNNativeSession.isCurrent(t))
+        val scope=api.verifiedSessionScope()
+        if(!HNNativeSession.isCurrent(t)||ownerKey==null||R107ParityGuard.printOwnerKey(scope)!=ownerKey)
+            throw ApiClient.AuthException()
         return t
     }
 
@@ -207,34 +213,53 @@ internal fun PrintedCards(
         }
         if (status.isNotBlank()) item { Text(status) }
         if (workspace=="In thẻ") {
+            val hasPending=pendingPrefs?.contains("pending_id")==true
+            if(legacyPending&&!legacyReviewed&&!hasPending)item{
+                Card(Modifier.fillMaxWidth()){
+                    Column(Modifier.padding(12.dp),verticalArrangement=Arrangement.spacedBy(6.dp)){
+                        Text("Có lô cũ chưa xác định tài khoản",fontWeight=FontWeight.SemiBold)
+                        Text("Kiểm tra lịch sử trên máy chủ trước khi tạo lô mới để tránh tạo trùng. Lô cũ không tự động được gửi lại.",fontSize=12.sp)
+                        TextButton(enabled=!busy,onClick={workspace="Lịch sử";run{history()}}){Text("Kiểm tra lịch sử")}
+                        OutlinedButton(enabled=!busy&&pendingPrefs!=null,onClick={
+                            if(pendingPrefs?.edit()?.putBoolean("legacy_reviewed",true)?.commit()==true)legacyReviewed=true
+                        }){Text("Đã đối chiếu lịch sử")}
+                    }
+                }
+            }
             item {
                 OutlinedTextField(quantity, { quantity = it.filter(Char::isDigit).take(4) },
-                    label = { Text("Số thẻ (1–2.000)") }, enabled = !busy && !preferences.contains("pending_id"),
+                    label = { Text("Số thẻ (1–2.000)") }, enabled = !busy && pendingPrefs!=null && !hasPending,
                     singleLine = true, modifier = Modifier.fillMaxWidth())
             }
             item {
-                Button(enabled = !busy, onClick = {
-                    val saved = preferences.getString("pending_id", null)
-                    val count = if (saved != null) preferences.getInt("pending_count", 100) else quantity.toIntOrNull()
-                    if (count == null || count !in 1..2000) {
-                        status = "Nhập số lượng từ 1 đến 2.000."
-                    } else run {
-                        val id = saved ?: UUID.randomUUID().toString()
-                        check(preferences.edit().putString("pending_id", id).putInt("pending_count", count).commit()) {
-                            "Không lưu được mã lô để thử lại."
+                Button(enabled = !busy&&pendingPrefs!=null&&(!legacyPending||legacyReviewed||hasPending), onClick = {
+                    val journal=pendingPrefs
+                    if(journal!=null){
+                        val saved = journal.getString("pending_id", null)
+                        val count = if (saved != null) journal.getInt("pending_count", 0) else quantity.toIntOrNull()
+                        if (count == null || count !in 1..2000) {
+                            status = "Nhập số lượng từ 1 đến 2.000."
+                        } else run {
+                            val id = saved ?: UUID.randomUUID().toString()
+                            require(R107ParityGuard.pendingLot(id,count)){"Mã lô chờ không hợp lệ. Kiểm tra lịch sử."}
+                            withContext(Dispatchers.IO) {
+                                val t=ownerTicket()
+                                check(journal.edit().putString("pending_id",id).putInt("pending_count",count).commit()){
+                                    "Không lưu được mã lô để thử lại."
+                                }
+                                val batch=api.callForSession(t,"adminPrintedCreate",JSONArray().put(id).put(count))
+                                val rows=batch.getJSONArray("cards");val codes=List(rows.length()){rows.getJSONObject(it).getString("code")}
+                                require(batch.optString("batchId")==id&&codes.size==count&&codes.distinct().size==count&&codes.all(printedCode::matches))
+                                check(HNNativeSession.isCurrent(t)&&R107ParityGuard.printOwnerKey(HNNativeSession.verifiedScope(t))==ownerKey)
+                                check(journal.edit().remove("pending_id").commit()){"Lô đã xác nhận nhưng chưa dọn được nhật ký; tải lại lịch sử."}
+                            }
+                            if(!HNNativeSession.isCurrent(ticket))throw ApiClient.AuthException()
+                            createdLot=PrintLot(id,count,0)
+                            lastPdf=null
+                            history()
                         }
-                        withContext(Dispatchers.IO) {
-                            val t=ownerTicket();val batch=api.callForSession(t,"adminPrintedCreate",JSONArray().put(id).put(count))
-                            val rows=batch.getJSONArray("cards");val codes=List(rows.length()){rows.getJSONObject(it).getString("code")}
-                            require(batch.optString("batchId")==id&&codes.size==count&&codes.distinct().size==count&&codes.all(printedCode::matches))
-                            check(HNNativeSession.isCurrent(t))
-                        }
-                        preferences.edit().remove("pending_id").apply()
-                        createdLot=PrintLot(id,count,0)
-                        lastPdf=null
-                        history()
                     }
-                }) { Text(if (preferences.contains("pending_id")) "Tiếp tục tạo lô" else "Tạo lô QR") }
+                }) { Text(if (hasPending) "Tiếp tục tạo lô" else "Tạo lô QR") }
             }
             item {
                 Card(Modifier.fillMaxWidth()){
