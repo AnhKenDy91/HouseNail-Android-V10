@@ -134,6 +134,7 @@ class MainActivity : ComponentActivity() {
     private var dayConfirmedAt = -1L
     private var dayConfirmedTicket: HNNativeSession.Ticket? = null
     private var dayEventVersionR102: R102LiveVersion? = null
+    private var daySnapshotReadAtR102 = -1L
     private var eventRevisionR102 by mutableLongStateOf(0L)
     private var dayFresh by mutableStateOf(false)
     private fun validatedCalendarNetwork():android.net.Network? {
@@ -145,7 +146,7 @@ class MainActivity : ComponentActivity() {
         HNNativeSession.isCurrent(dayConfirmedTicket) &&
         R96ReadFreshness.current(calendarNetwork!=null&&validatedCalendarNetwork()==calendarNetwork,
             dayConfirmedEpoch,calendarConnectionEpoch,dayConfirmedAt,android.os.SystemClock.elapsedRealtime(),90_000L,dayReadError)
-    private fun invalidateDayAuthority(){dayConfirmedAt=-1L;dayConfirmedTicket=null;dayEventVersionR102=null;dayFresh=false}
+    private fun invalidateDayAuthority(){dayConfirmedAt=-1L;dayConfirmedTicket=null;dayEventVersionR102=null;daySnapshotReadAtR102=-1L;dayFresh=false}
     private fun currentBooking(b:JSONObject):Boolean = dayCurrent() && b.optString("date")==selectedDay.format(dayFmt) &&
         bookings.any{it.optString("id")==b.optString("id")&&it.toString()==b.toString()}
     private fun openVerifiedBooking(b:JSONObject) {
@@ -460,7 +461,11 @@ class MainActivity : ComponentActivity() {
         }
         val priorVersionR102 = dayEventVersionR102
         val priorRowsR102 = bookings
+        // Time-dependent booking permissions must be re-evaluated even when
+        // no row changed. Never extend the age of a full snapshot on a probe.
+        val ageR102 = android.os.SystemClock.elapsedRealtime() - daySnapshotReadAtR102
         val mayReuseR102 = background && priorVersionR102 != null && lastSync != null &&
+            daySnapshotReadAtR102 >= 0L && ageR102 in 0L until 300_000L &&
             !dayReadError && dayConfirmedEpoch == epoch && HNNativeSession.isCurrent(dayConfirmedTicket)
         lifecycleScope.launch(Dispatchers.IO) {
             try {
@@ -480,6 +485,7 @@ class MainActivity : ComponentActivity() {
                     if(bookings.map{it.toString()}!=list.map{it.toString()})bookings=list
                     dayReadError = false
                     dayEventVersionR102 = beforeR102?.takeIf { it == afterR102 }
+                    if (!reuseR102) daySnapshotReadAtR102 = android.os.SystemClock.elapsedRealtime()
                     dayConfirmedTicket=startingTicket;dayConfirmedAt=android.os.SystemClock.elapsedRealtime();dayConfirmedEpoch=epoch;dayFresh=dayCurrent()
                     if (!staffAccount) HouseNailTodayWidget.save(this@MainActivity, day, list)
                     val openID = selectedBooking?.optString("id")
