@@ -1,6 +1,16 @@
-name: HouseNail Android R106 manual audit QA
+name: HouseNail Android R107 audit QA
 on:
   workflow_dispatch:
+  # Source changes alone never start a build. A change to this QA audit
+  # workflow may start one isolated audit on the canonical QA branch.
+  push:
+    branches:
+      - integration/android-150-r93-parity-qa
+    paths:
+      - '.github/workflows/qa-full-audit-android.yml'
+concurrency:
+  group: manager-android-audit-${{ github.ref }}
+  cancel-in-progress: false
 permissions:
   contents: read
 jobs:
@@ -51,6 +61,38 @@ jobs:
             find app/build -name 'lint-results-debug.txt' -exec cat {} \;
           fi
           exit "$status"
+      - name: Verify QA artifact and record actual test results
+        if: success()
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          proof_path = Path('hn-build-source.json')
+          proof = json.loads(proof_path.read_text())
+          assert proof['sourceVerified'] is True
+          assert proof['sourceCommit'] == os.environ['GITHUB_SHA']
+          assert proof['branch'] == 'integration/android-150-r93-parity-qa'
+          apk = Path('app/build/outputs/apk/debug/app-debug.apk')
+          assert apk.is_file() and apk.stat().st_size > 0
+          files = sorted(Path('app/build/test-results/testDebugUnitTest').glob('TEST-*.xml'))
+          assert files, 'No Android unit test result XML produced'
+          counts = dict(tests=0, failures=0, errors=0, skipped=0)
+          for file in files:
+              root = ET.parse(file).getroot()
+              assert root.tag == 'testsuite'
+              for field in counts:
+                  counts[field] += int(root.get(field, '0'))
+          assert counts['tests'] > counts['skipped']
+          assert counts['failures'] == counts['errors'] == 0
+          proof.update(buildVerified=True, gradleTasks=['lintDebug', 'testDebugUnitTest', 'assembleDebug'],
+                       unitTestCounts=counts, apkSha256=hashlib.sha256(apk.read_bytes()).hexdigest(),
+                       apkBytes=apk.stat().st_size, runId=os.environ['GITHUB_RUN_ID'],
+                       physicalDeviceQA='not performed', distribution='QA debug only',
+                       note='CI build, lint and unit tests passed for this exact commit; not proof of device or visual parity.')
+          proof_path.write_text(json.dumps(proof, indent=2) + '\n')
+          print(json.dumps(proof, indent=2))
+          PY
       - name: Upload lint diagnostics
         if: always()
         uses: actions/upload-artifact@v4
@@ -63,7 +105,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: HouseNail-Manager-R106-QA-debug
+          name: HouseNail-Manager-R107-QA-debug
           path: |
             app/build/outputs/apk/debug/app-debug.apk
             hn-build-source.json
