@@ -57,15 +57,26 @@ internal fun R93AvailabilityScreen(api:ApiClient,p:MainActivity.Palette,lifecycl
         minOf(5,c.optInt("capacity",1),c.optInt("maxGroupSize",1)).coerceAtLeast(1) else 1}?:1
     val currentService=services.firstOrNull{it.optString("id")==service}
     val serviceMinutes=currentService?.optInt("minutes")?:0
-    data class Result(val slots:Map<LocalDate,List<String>>,val at:Long)
-    var verified by remember(session,week,service,guests,generation){mutableStateOf<Result?>(null)}
+    data class DayResult(val slots:List<String>,val at:Long)
+    var verified by remember(session,week,service,guests,generation){mutableStateOf<Map<LocalDate,DayResult>>(emptyMap())}
+    var failures by remember(session,week,service,guests,generation){mutableStateOf<Set<LocalDate>>(emptySet())}
     var selected by remember(session,day,service,guests,generation){mutableStateOf("")}
     var error by remember(session,week,service,guests,generation){mutableStateOf<String?>(null)}
     var busy by remember(session,week,service,guests,generation){mutableStateOf(false)}
     var clock by remember { mutableStateOf(System.currentTimeMillis()) }
     val today=LocalDate.now(R93ParityPolicy.salonZone)
-    LaunchedEffect(session,generation) {
+    val context=LocalContext.current
+    val online by produceState(initialValue=false,context){
+        val manager=context.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+        while(true){
+            val network=manager?.activeNetwork
+            value=manager?.getNetworkCapabilities(network)?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)==true
+            delay(1000)
+        }
+    }
+    LaunchedEffect(session,generation,online) {
         configBusy=true;configError=null;config=null
+        if(!online){configBusy=false;configError="Đang ngoại tuyến. Cần kết nối để xác minh giờ trống.";return@LaunchedEffect}
         try {
             config=withContext(Dispatchers.IO){
                 val scope=api.verifiedSessionScope()
@@ -81,41 +92,46 @@ internal fun R93AvailabilityScreen(api:ApiClient,p:MainActivity.Palette,lifecycl
         catch(_:Exception){configError="Chưa tải được cấu hình dịch vụ."}
         finally{configBusy=false}
     }
-    LaunchedEffect(session,week,service,guests,generation,config) {
-        val c=config?:return@LaunchedEffect
-        if(currentService==null || guests !in 1..limit) return@LaunchedEffect
+    LaunchedEffect(session,week,day,service,guests,generation,config,online) {
+        verified=emptyMap();failures=emptySet();error=null;selected=""
+        if(!online||config==null||currentService==null||guests !in 1..limit)return@LaunchedEffect
+        val days=(listOf(day)+(0L..6L).map{week.plusDays(it)}).distinct().filter{it>=LocalDate.now(R93ParityPolicy.salonZone)}
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED){
             while(true){
-                busy=true;error=null;verified=null
+                busy=true;error=null;failures=emptySet()
                 try {
-                    val result=withContext(Dispatchers.IO){
-                        val scope=api.verifiedSessionScope()
-                        val map=linkedMapOf<LocalDate,List<String>>()
-                        for(i in 0L..6L){
-                            val d=week.plusDays(i)
-                            if(d<LocalDate.now(R93ParityPolicy.salonZone)) continue
-                            val args=JSONArray().put(d.toString()).put(service)
-                            if(guests>1) args.put(JSONObject().put("guestCount",guests))
-                            val response=api.callArray("adminAvailability",args)
-                            val values=(0 until response.length()).map{response.get(it) as? String?:error("Giờ không hợp lệ")}
-                            require(values.all{it.matches(Regex("(?:[01][0-9]|2[0-3]):[0-5][0-9]"))})
-                            map[d]=R93ParityPolicy.validSlots(d,values,LocalDateTime.now(R93ParityPolicy.salonZone))
-                        }
-                        check(api.verifiedSessionScope()==scope)
-                        Result(map,System.currentTimeMillis())
+                    val identity=withContext(Dispatchers.IO){api.verifiedSessionScope()}
+                    val credential=HNNativeSession.current()
+                    for(d in days){
+                        if(d<LocalDate.now(R93ParityPolicy.salonZone))continue
+                        try{
+                            val result=withContext(Dispatchers.IO){
+                                check(HNNativeSession.isCurrent(credential))
+                                val args=JSONArray().put(d.toString()).put(service)
+                                if(guests>1)args.put(JSONObject().put("guestCount",guests))
+                                val response=api.callArray("adminAvailability",args)
+                                val values=(0 until response.length()).map{response.get(it) as? String?:error("Giờ không hợp lệ")}
+                                require(values.all{it.matches(Regex("(?:[01][0-9]|2[0-3]):[0-5][0-9]"))})
+                                check(HNNativeSession.isCurrent(credential)&&api.verifiedSessionScope()==identity)
+                                DayResult(R93ParityPolicy.validSlots(d,values,LocalDateTime.now(R93ParityPolicy.salonZone)),System.currentTimeMillis())
+                            }
+                            verified=verified+(d to result)
+                            if(d==day&&selected.isNotBlank()&&selected !in result.slots)selected=""
+                        }catch(e:CancellationException){throw e}
+                        catch(e:ApiClient.AuthException){throw e}
+                        catch(_:Exception){failures=failures+d;verified=verified-d;if(d==day)selected=""}
                     }
-                    verified=result
                 } catch(e:CancellationException){throw e}
                 catch(e:ApiClient.AuthException){onLogin();return@repeatOnLifecycle}
-                catch(_:Exception){error="Chưa xác minh được giờ trống. Hãy kiểm tra lại."}
+                catch(_:Exception){error="Chưa xác minh được giờ trống. Hãy kiểm tra lại.";verified=emptyMap();selected=""}
                 finally{busy=false}
-                delay(if(error==null)45_000L else 15_000L)
+                delay(if(error==null&&failures.isEmpty())45_000L else 15_000L)
             }
         }
     }
     LaunchedEffect(session){while(true){clock=System.currentTimeMillis();delay(1000)}}
-    val slots=verified?.slots?.get(day)?.let{R93ParityPolicy.validSlots(day,it,LocalDateTime.now(R93ParityPolicy.salonZone))}
-    val fresh=verified?.let{clock-it.at in 0L..60_000L}==true && !busy && error==null
+    val slots=verified[day]?.slots?.let{R93ParityPolicy.validSlots(day,it,LocalDateTime.now(R93ParityPolicy.salonZone))}
+    val fresh=online&&verified[day]?.let{clock-it.at in 0L..60_000L}==true&&day !in failures&&error==null&&config!=null
     LazyColumn(contentPadding=PaddingValues(14.dp),verticalArrangement=Arrangement.spacedBy(14.dp)){
         item {
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
@@ -134,11 +150,11 @@ internal fun R93AvailabilityScreen(api:ApiClient,p:MainActivity.Palette,lifecycl
                 }
                 Row(horizontalArrangement=Arrangement.spacedBy(4.dp)){
                     (0L..6L).forEach{i->
-                        val d=week.plusDays(i);val count=verified?.slots?.get(d)?.size
+                        val d=week.plusDays(i);val result=verified[d];val count=result?.slots?.let{R93ParityPolicy.validSlots(d,it,LocalDateTime.now(R93ParityPolicy.salonZone)).size};val checked=result!=null&&online&&clock-result.at in 0L..60_000L&&d !in failures
                         Column(Modifier.weight(1f).clip(RoundedCornerShape(10.dp)).background(if(d==day)p.accent.copy(alpha=.15f) else p.surface)
                             .clickable(enabled=d>=today){day=d;selected=""}.padding(vertical=9.dp),horizontalAlignment=Alignment.CenterHorizontally){
                             Text(d.format(shortDate),fontSize=10.sp,color=p.ink,maxLines=1)
-                            Text(if(count==null)"—" else if(count==0)"Hết" else count.toString(),fontSize=12.sp,fontWeight=FontWeight.Bold,color=p.accent)
+                            Text(if(count==null||!checked)"—" else if(count==0)"Hết" else count.toString(),fontSize=12.sp,fontWeight=FontWeight.Bold,color=p.accent)
                         }
                     }
                 }
@@ -161,7 +177,7 @@ internal fun R93AvailabilityScreen(api:ApiClient,p:MainActivity.Palette,lifecycl
         }
         item {
             if(busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            Text(when{service.isBlank()->"Chọn dịch vụ để xem giờ trống";error!=null->error!!;slots==null||!fresh->"Chưa có kết quả được xác minh";else->"${slots.size} khung giờ trống"},color=p.ink,fontWeight=FontWeight.SemiBold)
+            Text(when{!online->"Ngoại tuyến · chưa xác minh giờ trống";service.isBlank()->"Chọn dịch vụ để xem giờ trống";error!=null->error!!;day in failures->"Chưa kiểm tra được ngày này";slots==null||!fresh->"Chưa có kết quả được xác minh";else->"${slots.size} khung giờ trống"},color=p.ink,fontWeight=FontWeight.SemiBold)
             Text("Chỉ hiển thị giờ máy chủ xác nhận; máy chủ kiểm tra lại khi tạo lịch.",fontSize=12.sp,color=p.secondary)
             if(fresh && slots!=null){
                 slots.chunked(3).forEach{group->
@@ -175,7 +191,7 @@ internal fun R93AvailabilityScreen(api:ApiClient,p:MainActivity.Palette,lifecycl
                 }
             }
             TextButton(onClick={generation++},enabled=!busy&&!configBusy){Text("Kiểm tra lại")}
-            Button(onClick={onBook(day,service,guests,selected,serviceMinutes)},enabled=fresh&&slots?.contains(selected)==true&&selected.isNotBlank(),modifier=Modifier.fillMaxWidth()){Text("Tạo lịch")}
+            Button(onClick={if(fresh&&slots?.contains(selected)==true)onBook(day,service,guests,selected,serviceMinutes)},enabled=fresh&&slots?.contains(selected)==true&&selected.isNotBlank(),modifier=Modifier.fillMaxWidth()){Text("Tạo lịch")}
         }
     }
 }

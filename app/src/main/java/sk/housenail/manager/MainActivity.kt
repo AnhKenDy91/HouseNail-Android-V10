@@ -138,7 +138,7 @@ class MainActivity : ComponentActivity() {
     private var smartProof by mutableStateOf<String?>(null)
     private var qrPurpose = "member"
     private data class QrRequest(val session: String, val purpose: String, val paper: String?, val route: String, val tabIndex: Int)
-    private var qrRequest: QrRequest? = null
+    private var qrRequest by mutableStateOf<QrRequest?>(null)
 
     private fun openSmartLink(paper: String? = null) {
         if (!authenticated || !deviceUnlocked) return
@@ -1907,54 +1907,24 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun QuickScan(p: Palette) {
-        LazyColumn(contentPadding = PaddingValues(horizontal = 19.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(22.dp)) {
-            item {
-                Text("H O U S E  N A I L", fontSize = 11.sp, fontFamily = FontFamily.Serif, fontWeight = FontWeight.SemiBold, letterSpacing = 2.sp, color = p.accent)
-                Spacer(Modifier.height(9.dp))
-                Text("Quét thẻ & chăm sóc", fontSize = 29.sp, fontFamily = FontFamily.Serif, fontWeight = FontWeight.Medium, color = p.ink)
-                Text("Mở hồ sơ thành viên nhanh chóng, chính xác và bảo mật.", fontSize = 14.sp, color = p.secondary)
-            }
-            item {
-                Box(
-                    Modifier.fillMaxWidth().heightIn(min = 350.dp).clip(RoundedCornerShape(29.dp))
-                        .background(Brush.linearGradient(if (themeName == "mint") listOf(Color(.09f,.25f,.19f), Color(0xFF226E56)) else listOf(Color(.18f,.15f,.16f), Color(.36f,.25f,.28f))))
-                        .border(1.dp, p.champagne.copy(alpha = .53f), RoundedCornerShape(29.dp)).clickable { startQr() },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(Modifier.padding(vertical = 37.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                        Box(Modifier.size(180.dp).border(1.dp, p.champagne.copy(alpha = .72f), RoundedCornerShape(29.dp)), contentAlignment = Alignment.Center) {
-                            Box(Modifier.size(148.dp).border(1.dp, Color.White.copy(alpha = .22f), RoundedCornerShape(22.dp)), contentAlignment = Alignment.Center) {
-                                Icon(Icons.Default.QrCodeScanner, null, tint = p.champagne, modifier = Modifier.size(97.dp))
-                            }
-                        }
-                        Text("QR EXPRESS", fontSize = 11.sp, letterSpacing = 4.sp, color = p.champagne)
-                        Text("CHẠM ĐỂ MỞ CAMERA", fontFamily = FontFamily.Serif, fontWeight = FontWeight.SemiBold, letterSpacing = 1.4.sp, color = Color.White)
-                        Text("Quét mã HouseNail", color = Color.White.copy(alpha = .76f))
+        val session=r93Session
+        R93LiveQrScreen(lifecycle,session,photoPending=qrRequest!=null,
+            accept={raw->
+                if(!authenticated||!deviceUnlocked||r93Session!=session||tab!=2||screen!="main")false
+                else {
+                    val identifier=memberIdentifier(raw)
+                    if(identifier==null)false
+                    else{
+                        qrRequest=null
+                        selectedMember=identifier
+                        tab=3
+                        true
                     }
                 }
-            }
-            item {
-                OutlinedButton(onClick = { startQrPhoto() }, modifier = Modifier.fillMaxWidth()) { Text("Chọn ảnh chứa mã QR") }
-                OutlinedButton(onClick = { openSmartLink() }, modifier = Modifier.fillMaxWidth()) {
-                    Icon(Icons.Default.CreditCard, null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("Ghép thẻ giấy thông minh")
-                }
-                SectionTitle(p, "Quy trình chăm sóc", "Ba bước, không làm thay đổi dữ liệu khi chỉ quét thẻ")
-                Spacer(Modifier.height(12.dp))
-                VIPPanel(p) {
-                    StepLine(p, "01", "Quét mã QR", "Đưa thẻ HouseNail vào khung camera")
-                    HorizontalDivider(color = p.border)
-                    StepLine(p, "02", "Kiểm tra thành viên", "Xem hạng VIP, số lượt và lịch sử")
-                    HorizontalDivider(color = p.border)
-                    StepLine(p, "03", "Xác nhận thao tác", "Chỉ ghi lượt khi bạn chủ động xác nhận")
-                }
-            }
-            item { Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(Icons.Default.Lock, null, tint = p.accent, modifier = Modifier.size(18.dp))
-                Text("Camera chỉ đọc QR. Không tự cộng điểm, hủy thẻ hay thay đổi lịch hẹn.", fontSize = 12.sp, color = p.secondary)
-            } }
-        }
+            },
+            phone={raw->raw.takeIf{!it.contains("://")}?.let{normalizePhone(it)}},
+            onPhoto={startQrPhoto()},
+            onLink={openSmartLink()})
     }
 
     @Composable

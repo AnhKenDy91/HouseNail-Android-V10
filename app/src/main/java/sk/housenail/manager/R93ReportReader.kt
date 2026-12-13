@@ -4,8 +4,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** Full R90/R93 bundle verification shared by the native home overview and detailed report.
- *  In this QA stage, every call is fresh and online. No unverified data is written to disk
- *  or used to authorize a mutation. Conditional and encrypted durable caching remain a separate gate.
+ *  Every result is verified online. Exact same-session report versions may reuse a complete
+ *  validated RAM snapshot. No display snapshot is used to authorize mutations.
  */
 internal class R93ReportReader(private val api: ApiClient) {
     data class Entry(
@@ -21,11 +21,37 @@ internal class R93ReportReader(private val api: ApiClient) {
         check(api.verifiedSessionScope() == scope) { "Phiên đã thay đổi. Hãy tải lại." }
         return result
     }
-    fun read(range: R93ParityPolicy.Range): Entry {
-        val from = range.from.toString()
-        val to = range.to.toString()
-        val bundle = ownerRead("adminBusinessReportBundle", JSONArray().put(from).put(to).put(JSONObject.NULL))
-        return validate(bundle, range)
+    private data class Cached(val credential: HNNativeSession.Ticket, val identity: String, val entry: Entry, val full: String)
+    private val cache=linkedMapOf<R93ParityPolicy.Range,Cached>()
+    @Synchronized fun read(range: R93ParityPolicy.Range): Entry {
+        val credential=HNNativeSession.current()
+        val identity=api.verifiedSessionScope()
+        check(identity.startsWith("owner\n")&&HNNativeSession.isCurrent(credential)){"Chỉ chủ tiệm được xem báo cáo."}
+        cache.entries.removeAll{!HNNativeSession.isCurrent(it.value.credential)||it.value.identity!=identity}
+        val from=range.from.toString();val to=range.to.toString()
+        val prior=cache[range]
+        fun current():Boolean=HNNativeSession.isCurrent(credential)&&api.verifiedSessionScope()==identity
+        fun load(known:String?):JSONObject=api.call("adminBusinessReportBundle",JSONArray().put(from).put(to).put(known?:JSONObject.NULL))
+        var bundle=load(prior?.entry?.version)
+        check(current()){"Phiên báo cáo đã thay đổi."}
+        if(bundle.opt("unchanged")==true){
+            val exact=prior!=null&&bundle.opt("protocol")==1&&bundle.optString("from")==from&&bundle.optString("to")==to&&bundle.optString("snapshotVersion")==prior.entry.version
+            if(exact&&prior!=null){
+                // Revalidate the original complete response before returning a fresh result.
+                bundle=JSONObject(prior.full)
+            }else{
+                cache.remove(range);bundle=load(null)
+                check(current()){"Phiên báo cáo đã thay đổi."}
+            }
+        }
+        val value=validate(bundle,range)
+        check(HNNativeSession.isCurrent(credential)){"Phiên báo cáo đã thay đổi."}
+        val full=bundle.toString()
+        if(full.toByteArray(Charsets.UTF_8).size<=1_100_000){
+            cache.remove(range);cache[range]=Cached(credential,identity,value,full)
+            while(cache.size>3)cache.remove(cache.keys.first())
+        }else cache.remove(range)
+        return value
     }
     fun previous(range: R93ParityPolicy.Range): Int {
         val value = ownerRead("adminReportOverviewCompare", JSONArray().put(range.from.toString()).put(range.to.toString()))

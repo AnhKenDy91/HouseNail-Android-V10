@@ -20,10 +20,15 @@ The IPA is not converted into an APK. Android remains native Kotlin/Compose, usi
 - Native storage/sync settings for owner and staff; cache clearing does not modify server data. Main activity action feedback is centered and dismissible.
 - QA must verify the Android login header and session cookie against the real backend, account switching, permission revocation, expired tokens and renewal races.
 
+## Embedded native QR and report synchronization update
+- Native QR tab uses an embedded camera, with lifecycle pause, single accepted scan, phone fallback, photo picker and flash controls; linking remains native. Camera, flash and permission behavior require actual Android hardware testing.
+- R93 report bundle reads reuse an exact server-confirmed snapshot version in RAM, limited to three reports and the current verified account/credential epoch.
+- Weekly availability now checks the selected day first, tracks the age and failure of each day independently, and disables booking from expired or offline results. The editor still revalidates the selection.
+
 ## Release blockers / remaining parity work
-- Full smartSync row-delta integration, offline display grants, report snapshot persistence and complete lifecycle/session invalidation equivalence. Native encrypted conditional cache and storage controls now implemented; still require device verification.
+- Full smartSync row-delta integration, offline display grants, durable report snapshot persistence and complete lifecycle/session invalidation equivalence. Native encrypted conditional cache and storage controls now implemented; still require device verification.
 - Durable write journal/idempotency/reconciliation, permission refresh, staff assignments and actual people editing parity, all booking mutation/error paths.
-- Member detail/card visual and workflow parity (including account-linking and paper-card lifecycle), embedded live scanner, photo/camera device verification, torch and phone input parity.
+- Member detail/card visual and workflow parity (including account-linking and paper-card lifecycle), photo/camera device verification, scanner variants in paper-link flow, and exact member/QR visual and interaction parity.
 - Notification inbox and FCM routing/suppression, owner Smart Marketing, settings pages and every iOS destination; full staff and owner report layouts, charts/export/reconciliation.
 - Side-by-side screenshots, accessibility/typography/theme comparison and native device functional regression for both roles. OS-native permission dialogs and system chrome may differ.
 - Shared backend R93 availability and verified staging test data; never treat an unavailable endpoint as a zero statistic.
