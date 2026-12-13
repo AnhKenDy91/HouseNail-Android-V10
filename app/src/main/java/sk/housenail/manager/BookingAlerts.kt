@@ -145,6 +145,7 @@ object BookingAlerts {
         if (!loggedIn(ctx) || p.getBoolean(KEY_STAFF, false) != staff) {
             grantGeneration.incrementAndGet()
             clearGrant(ctx)
+            R93InboxStore.clear(ctx)
             p.edit().remove(KEY_SEEN).remove(KEY_CHANGE_SEEN).remove(KEY_PRIMED).apply()
         }
         p.edit().putBoolean(KEY_ACTIVE, true).putBoolean(KEY_STAFF, staff).apply()
@@ -202,6 +203,7 @@ object BookingAlerts {
             .remove(KEY_REGISTERED_AT).remove(KEY_SEEN).remove(KEY_CHANGE_SEEN).remove(KEY_PRIMED).apply()
         safeWorkManager(ctx)?.cancelUniqueWork(WORK_NAME)
         NotificationManagerCompat.from(ctx).cancelAll()
+        R93InboxStore.clear(ctx)
     }
 
     /** First run: snapshot silently; subsequent scans alert only on unseen booking IDs. */
@@ -213,15 +215,25 @@ object BookingAlerts {
         val from = if (staff) today else today.minusDays(7)
         val to = today.plusDays(if (staff) 30 else 180)
         val generation = grantGeneration.get()
-        val rows = ApiClient().callArray("adminList", JSONArray().put(from.toString()).put(to.toString()))
-        if (generation != grantGeneration.get()) return
-        reconcile(ctx, rows)
+        val api=ApiClient()
+        val ticket=HNNativeSession.current()
+        val identity=api.verifiedSessionScope()
+        if(!HNNativeSession.isCurrent(ticket)||identity.startsWith("staff\n")!=staff)return
+        val rows=api.callForSession(ticket,"adminList",JSONArray().put(from.toString()).put(to.toString())).getJSONArray("_value")
+        if(generation!=grantGeneration.get()||!HNNativeSession.isCurrent(ticket)||api.verifiedSessionScope()!=identity)return
+        val ids=R93ReportReader.rows(rows).map{row->
+            val day=LocalDate.parse(row.getString("date"))
+            require(!day.isBefore(from)&&!day.isAfter(to)&&row.opt("localSnapshotOnly")!=true)
+            row.getString("id").also{require(it.isNotBlank())}
+        }
+        require(ids.distinct().size==ids.size)
+        reconcile(ctx, rows,ticket,generation)
         if (!fcmServerRegistered(ctx)) initializeFcmAndSync(ctx)
     }
 
     @Synchronized
-    private fun reconcile(context: Context, rows: JSONArray) {
-        if (!enabled(context) || !loggedIn(context)) return
+    private fun reconcile(context: Context, rows: JSONArray,ticket:HNNativeSession.Ticket,generation:Long) {
+        if (!enabled(context) || !loggedIn(context)||generation!=grantGeneration.get()||!HNNativeSession.isCurrent(ticket)) return
         val p = prefs(context)
         val wasPrimed = p.getBoolean(KEY_PRIMED, false)
         val seen = p.getStringSet(KEY_SEEN, emptySet())?.toMutableSet() ?: mutableSetOf()
@@ -236,8 +248,11 @@ object BookingAlerts {
             seen.add(id)
         }
         p.edit().putStringSet(KEY_SEEN, seen).putBoolean(KEY_PRIMED, true).apply()
+        // Record all verified new events; limit system notification bursts only.
+        for(item in fresh) R93InboxStore.record(context,ticket,item,"new")
         // Limit bursts after a long absence and avoid repeat alerts from future scans.
         for (item in fresh.takeLast(5)) {
+            if(generation!=grantGeneration.get()||!HNNativeSession.isCurrent(ticket))break
             post(
                 context,
                 item.optString("id"),
@@ -248,7 +263,7 @@ object BookingAlerts {
                 false
             )
         }
-        if (fresh.size > 5) {
+        if (fresh.size > 5 && generation==grantGeneration.get() && HNNativeSession.isCurrent(ticket)) {
             post(context, "summary_" + System.currentTimeMillis(), "", "",
                 (fresh.size - 5).toString() + " lịch mới khác", "", true)
         }
@@ -289,8 +304,13 @@ object BookingAlerts {
         val generation = grantGeneration.get()
         grantQueue.execute {
             if (generation != grantGeneration.get() || !fcmServerRegistered(ctx)) return@execute
+            val api=ApiClient()
+            val ticket=try{HNNativeSession.current()}catch(_:Exception){return@execute}
             val rows = try {
-                ApiClient().callArray("adminList", JSONArray().put(day.toString()).put(day.toString()))
+                val identity=api.verifiedSessionScope()
+                val data=api.callForSession(ticket,"adminList",JSONArray().put(day.toString()).put(day.toString())).getJSONArray("_value")
+                check(HNNativeSession.isCurrent(ticket)&&api.verifiedSessionScope()==identity)
+                data
             } catch (_: Exception) {
                 return@execute
             }
@@ -299,15 +319,17 @@ object BookingAlerts {
                 val booking = rows.optJSONObject(index) ?: continue
                 if (booking.optString("id") != id || booking.optString("date") != day.toString() ||
                     booking.optLong("version", -1L) != version || booking.optString("status") != status) continue
-                postVerifiedChange(ctx, booking, event, version, generation)
+                postVerifiedChange(ctx, booking, event, version, generation,ticket)
                 break
             }
         }
     }
 
     @Synchronized
-    private fun postVerifiedChange(context: Context, booking: JSONObject, event: String, version: Long, generation: Long) {
-        if (generation != grantGeneration.get() || !fcmServerRegistered(context) || !canNotify(context)) return
+    private fun postVerifiedChange(context: Context, booking: JSONObject, event: String, version: Long, generation: Long,ticket:HNNativeSession.Ticket) {
+        if (generation != grantGeneration.get() || !HNNativeSession.isCurrent(ticket)||!fcmServerRegistered(context)) return
+        R93InboxStore.record(context,ticket,booking,event)
+        if(!canNotify(context))return
         val id = booking.optString("id")
         val key = "$event:$id:$version"
         val p = prefs(context)
@@ -340,7 +362,7 @@ object BookingAlerts {
             else -> "HouseNail · Lịch hẹn mới"
         }
         val detail = if (summary) name else
-            listOf(name.take(48).ifBlank { "Khách hàng" }, service.take(54), date, time)
+            listOf(name.take(48).ifBlank { "Khách hàng" }, service.take(54), if(date.isBlank())"" else formatNoticeDay(date), time)
                 .filter { it.isNotBlank() }.joinToString(" · ")
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP

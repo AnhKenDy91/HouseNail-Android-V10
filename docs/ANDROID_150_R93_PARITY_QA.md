@@ -48,11 +48,16 @@ The IPA is not converted into an APK. Android remains native Kotlin/Compose, usi
 - Native manual visit uses the exact iOS R93 booking-version and request-ID argument order, plus the paper identifier when applicable. The install-local encrypted journal records only account hash and request ID, survives logout/cache clearing, and blocks further manual awards until a verified receipt or rejection tombstone closes the pending request.
 - Fresh card identity/issuance/total checks precede manual awards; strict result and reread validation follow them. Unassigned paper QR activation is shown only after a matching unused-stock inspection. Receipt/abandon behavior and crash/restart recovery still require backend staging tests.
 
+## Native Android device inbox fallback
+- A native bell badge, date-grouped list, unread/new/move/cancel filters, exact seen-ID read marking and centered booking preview are implemented for the verified local FCM/polling event history. Retention is 30 days, up to 300 records, encrypted and bound to the verified account. Preview rechecks booking identity and date from the backend; logout clears device history.
+- The iOS `adminPushInbox` uses an APNs token and environment. Android's FCM registration contract does not establish an equivalent authoritative inbox endpoint. Do not send an FCM token to the APNs inbox or invent a backend API. The Android UI explicitly labels its history as device-local; server inbox/member-card creation events, move/cancel polling without FCM, and device-specific badge behavior remain unverified/incomplete.
+- CI run 49073668032 succeeded (encrypted snapshots and offline reader). The later manual-visit and inbox commits require their own successful builds.
+
 ## Release blockers / remaining parity work
 - Offline history/detail coverage, offline grant/UI lifecycle and durable SmartSync/report storage real-device verification. Native encrypted conditional cache and storage controls now implemented; still require device verification.
 - Other mutation reconciliation, manual-visit journal/receipt staging verification, permission refresh, assignment/actual attendance real-device and staging verification, all booking mutation/error paths.
 - Member detail/card visual and workflow parity (including account-linking and paper-card lifecycle), photo/camera device verification, scanner variants in paper-link flow, and exact member/QR visual and interaction parity.
-- Notification inbox and FCM routing/suppression, Smart Marketing staging and exact UI verification, settings pages and every iOS destination; full staff and owner report layouts, charts/export/reconciliation.
+- Server notification inbox and FCM routing/suppression (local fallback implemented), Smart Marketing staging and exact UI verification, settings pages and every iOS destination; full staff and owner report layouts, charts/export/reconciliation.
 - Side-by-side screenshots, accessibility/typography/theme comparison and native device functional regression for both roles. OS-native permission dialogs and system chrome may differ.
 - Shared backend R93 availability and verified staging test data; never treat an unavailable endpoint as a zero statistic.
 - Successful Android lint, unit tests and build, then release signature continuity and versionCode verification against actual distributed Android app.

@@ -818,6 +818,15 @@ class MainActivity : ComponentActivity() {
                         val tabState = rememberSaveableStateHolder()
                         Box(Modifier.padding(pad).fillMaxSize()) {
                             when {
+                                screen == "inbox" -> R93InboxScreen(api,p,r93Session,lifecycle,::openLogin){row->
+                                    if(authenticated&&deviceUnlocked){
+                                        val day=runCatching{LocalDate.parse(row.optString("date"))}.getOrNull()
+                                        if(day!=null){
+                                            screen="main";tab=1;selectedMember=null;selectCalendarDay(day)
+                                            pendingAlertBookingId=row.optString("id");reloadDay()
+                                        }
+                                    }
+                                }
                                 selectedBooking != null -> BookingDetail(p, selectedBooking!!)
                                 selectedMember != null -> MemberDetail(p, selectedMember!!)
                                 screen == "smart-printed-link" -> SmartPrintedLink128(
@@ -939,6 +948,7 @@ class MainActivity : ComponentActivity() {
             screen == "insights" -> if(insightSelected==null)"Khách hàng 360°" else insightSelected!!
             screen == "diagnostics" -> "Chẩn đoán kết nối"
             screen == "sync" -> "Bộ nhớ & đồng bộ"
+            screen == "inbox" -> "Thông báo"
             screen == "marketing" -> "Smart Marketing"
             screen == "staff-management" -> "Quản lý nhân viên"
             screen == "booking-hub" -> "Quản lý website & lịch"
@@ -990,6 +1000,12 @@ class MainActivity : ComponentActivity() {
                     Text(title, fontSize = 22.sp, fontWeight = FontWeight.SemiBold,
                         color = p.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
+                R93InboxButton(p,r93Session){
+                    if(authenticated&&deviceUnlocked&&!editorOpen){
+                        selectedBooking=null;selectedMember=null;reportSelected=null;insightSelected=null
+                        smartPaper=null;smartProof=null;printedCodeToBind=null;screen="inbox"
+                    }
+                }
                 Row(Modifier.clip(CircleShape).background(p.accent.copy(alpha = .10f))
                     .clickable { if (tab == 3) loadMembers() else reloadDay() }
                     .padding(horizontal = 11.dp, vertical = 8.dp),
@@ -1024,7 +1040,7 @@ class MainActivity : ComponentActivity() {
                             if (tab != i) {
                                 selectedBooking.let { if (it == null) tabBookingDetails.remove(tab) else tabBookingDetails[tab] = it }
                                 selectedMember.let { if (it == null) tabMemberDetails.remove(tab) else tabMemberDetails[tab] = it }
-                                tabScreens[tab] = if (screen == "smart-printed-link" || (screen == "printed-cards" && printedCodeToBind != null)) "main" else screen
+                                tabScreens[tab] = if (screen == "inbox" || screen == "smart-printed-link" || (screen == "printed-cards" && printedCodeToBind != null)) "main" else screen
                                 smartPaper = null; smartProof = null; printedCodeToBind = null
                                 tab = i
                                 screen = tabScreens[i] ?: "main"
