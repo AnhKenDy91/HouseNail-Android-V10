@@ -42,35 +42,39 @@ private data class PrintLot(val id: String, val count: Int, val issued: Int)
 @Composable
 internal fun PrintedCards(
     api: ApiClient,
-    initialCode: String?,
     identify: (String) -> String?,
-    normalize: (String) -> String?,
-    onSmartLink: (String?) -> Unit,
-    onAssigned: (String) -> Unit,
+    onInspect: (String) -> Unit,
+    onScan: () -> Unit,
+    onPhoto: () -> Unit,
     onLogin: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val preferences = remember { context.getSharedPreferences("printed_batches", Context.MODE_PRIVATE) }
     var quantity by rememberSaveable { mutableStateOf(preferences.getInt("pending_count", 100).toString()) }
-    var code by rememberSaveable(initialCode) { mutableStateOf(initialCode.orEmpty()) }
-    var phone by rememberSaveable { mutableStateOf("") }
-    var name by rememberSaveable { mutableStateOf("") }
+    var code by remember { mutableStateOf("") }
+    val ticket=remember{runCatching{HNNativeSession.current()}.getOrNull()}
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
     var lots by remember { mutableStateOf<List<PrintLot>>(emptyList()) }
     var next by remember { mutableStateOf<String?>(null) }
     var removing by remember { mutableStateOf<PrintLot?>(null) }
     var lastPdf by remember { mutableStateOf<File?>(null) }
-    var pendingAssignment by remember(initialCode) { mutableStateOf<JSONObject?>(null) }
+    fun ownerTicket():HNNativeSession.Ticket{
+        val t=ticket?:throw ApiClient.AuthException()
+        check(HNNativeSession.isCurrent(t)&&api.verifiedSessionScope().startsWith("owner\n")&&HNNativeSession.isCurrent(t))
+        return t
+    }
 
     suspend fun history(cursor: String? = null) {
-        val response = withContext(Dispatchers.IO) { api.call("adminPrintedList", JSONArray().put(cursor ?: JSONObject.NULL)) }
+        val response = withContext(Dispatchers.IO) { api.callForSession(ownerTicket(),"adminPrintedList", JSONArray().put(cursor ?: JSONObject.NULL)) }
         val rows = response.getJSONArray("items")
         val loaded = List(rows.length()) { i ->
             val item = rows.getJSONObject(i)
             PrintLot(item.getString("batchId"), item.getInt("count"), item.getInt("issued"))
         }
+        require(loaded.map{it.id}.distinct().size==loaded.size&&loaded.all{it.count in 1..2000&&it.issued in 0..it.count&&runCatching{UUID.fromString(it.id).toString().equals(it.id,true)}.getOrDefault(false)})
+        check(HNNativeSession.isCurrent(ticket))
         lots = if (cursor == null) loaded else (lots + loaded).distinctBy { it.id }
         next = response.optString("next").takeUnless { response.isNull("next") || it.isBlank() }
     }
@@ -105,11 +109,11 @@ internal fun PrintedCards(
         context.startActivity(Intent.createChooser(intent, "Lưu hoặc chia sẻ PDF A4"))
     }
 
-    LaunchedEffect(initialCode) { if (initialCode == null) run { history() } }
+    LaunchedEffect(Unit) { run { history() } }
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item { Text("Thẻ QR in sẵn") }
         if (status.isNotBlank()) item { Text(status) }
-        if (initialCode == null) {
+        kotlin.run {
             item {
                 OutlinedTextField(quantity, { quantity = it.filter(Char::isDigit).take(4) },
                     label = { Text("Số thẻ (1–2.000)") }, enabled = !busy && !preferences.contains("pending_id"),
@@ -126,7 +130,12 @@ internal fun PrintedCards(
                         check(preferences.edit().putString("pending_id", id).putInt("pending_count", count).commit()) {
                             "Không lưu được mã lô để thử lại."
                         }
-                        withContext(Dispatchers.IO) { api.call("adminPrintedCreate", JSONArray().put(id).put(count)) }
+                        withContext(Dispatchers.IO) {
+                            val t=ownerTicket();val batch=api.callForSession(t,"adminPrintedCreate",JSONArray().put(id).put(count))
+                            val rows=batch.getJSONArray("cards");val codes=List(rows.length()){rows.getJSONObject(it).getString("code")}
+                            require(batch.optString("batchId")==id&&codes.size==count&&codes.distinct().size==count&&codes.all(printedCode::matches))
+                            check(HNNativeSession.isCurrent(t))
+                        }
                         preferences.edit().remove("pending_id").apply()
                         history()
                     }
@@ -137,10 +146,12 @@ internal fun PrintedCards(
                 Text("${lot.count} thẻ · Đã giao ${lot.issued} · ${lot.id.take(8)}")
                 Button(enabled = !busy, onClick = { run {
                     val pdf = withContext(Dispatchers.IO) {
-                        val batch = api.call("adminPrintedOpen", JSONArray().put(lot.id))
+                        val t=ownerTicket();val batch = api.callForSession(t,"adminPrintedOpen", JSONArray().put(lot.id))
                         val rows = batch.getJSONArray("cards")
+                        require(batch.optString("batchId")==lot.id&&rows.length()==lot.count&&HNNativeSession.isCurrent(t))
                         writePrintedCardsPdf(context, lot.id, List(rows.length()) { rows.getJSONObject(it).getString("code") })
                     }
+                    check(HNNativeSession.isCurrent(ticket))
                     lastPdf = pdf
                     share(pdf)
                 } }) { Text("Xuất PDF A4") }
@@ -151,46 +162,12 @@ internal fun PrintedCards(
         }
         item {
             Text("Gắn thẻ QR cho khách")
-            Button(enabled = !busy, onClick = {
-                onSmartLink(identify(code)?.takeIf(printedCode::matches))
-            }, modifier = Modifier.fillMaxWidth()) { Text("Ghép thẻ bằng QR từ app khách") }
-            Text("Khách chưa có app? Gắn bằng số điện thoại bên dưới.")
+            Text("Xác minh trạng thái thẻ giấy trước khi chọn cách kích hoạt.")
+            OutlinedTextField(code,{code=it},enabled=!busy,label={Text("QR thẻ giấy")},singleLine=true,modifier=Modifier.fillMaxWidth())
+            Button(onClick={identify(code)?.takeIf(printedCode::matches)?.let(onInspect)},enabled=!busy&&identify(code)?.let(printedCode::matches)==true,modifier=Modifier.fillMaxWidth()){Text("Kiểm tra thẻ giấy")}
+            Button(onClick=onScan,enabled=!busy,modifier=Modifier.fillMaxWidth()){Text("Quét QR thẻ giấy")}
+            TextButton(onClick=onPhoto,enabled=!busy){Text("Chọn ảnh QR")}
         }
-        item {
-            OutlinedTextField(code, { code = it }, label = { Text("Mã QR hoặc đường dẫn") },
-                enabled = !busy && initialCode == null, singleLine = true, modifier = Modifier.fillMaxWidth())
-        }
-        item {
-            OutlinedTextField(phone, { phone = it }, label = { Text("Số điện thoại") },
-                enabled = !busy, singleLine = true, modifier = Modifier.fillMaxWidth())
-        }
-        item {
-            OutlinedTextField(name, { name = it }, label = { Text("Họ tên nếu là khách mới") },
-                enabled = !busy, singleLine = true, modifier = Modifier.fillMaxWidth())
-        }
-        item {
-            Button(enabled = !busy, onClick = {
-                val id = identify(code)?.takeIf(printedCode::matches)
-                val number = normalize(phone)
-                if (id == null || number == null) status = "Nhập QR thẻ in và số điện thoại hợp lệ."
-                else pendingAssignment = JSONObject().put("code", id).put("phone", number).put("name", name.trim())
-            }) { Text("Gắn thẻ QR") }
-        }
-    }
-    pendingAssignment?.let { args ->
-        AlertDialog(onDismissRequest = { pendingAssignment = null },
-            title = { Text("Xác nhận gắn thẻ cho khách") },
-            text = { Text("Kiểm tra đúng số điện thoại ${args.optString("phone")} và thông tin khách trước khi gắn. Điểm hiện có được xử lý theo quy định máy chủ.") },
-            dismissButton = { TextButton(onClick = { pendingAssignment = null }) { Text("Hủy") } },
-            confirmButton = { TextButton(enabled = !busy, onClick = {
-                pendingAssignment = null
-                run {
-                    val result = withContext(Dispatchers.IO) { api.call("adminPrintedBind", JSONArray().put(args)) }
-                    val cardId = result.getString("cardId")
-                    require(cardId.isNotBlank()) { "Chưa xác nhận được liên kết. Kiểm tra thẻ trước khi thử lại." }
-                    onAssigned(cardId)
-                }
-            }) { Text("Xác nhận gắn") } })
     }
     removing?.let { lot ->
         AlertDialog(onDismissRequest = { removing = null }, title = { Text("Xóa lô khỏi lịch sử in?") },
@@ -199,8 +176,13 @@ internal fun PrintedCards(
             confirmButton = { TextButton(onClick = {
                 removing = null
                 run {
-                    withContext(Dispatchers.IO) { api.call("adminPrintedArchive", JSONArray().put(lot.id)) }
-                    lots = lots.filterNot { it.id == lot.id }
+                    withContext(Dispatchers.IO) {
+                        val t=ownerTicket();val receipt=api.callForSession(t,"adminPrintedArchive",JSONArray().put(lot.id))
+                        require(receipt.opt("archived")==true&&HNNativeSession.isCurrent(t))
+                        File(context.cacheDir,"printed/HouseNail-QR-"+lot.id+".pdf").delete()
+                    }
+                    if(lastPdf?.name=="HouseNail-QR-"+lot.id+".pdf")lastPdf=null
+                    history()
                 }
             }) { Text("Xóa khỏi lịch sử") } })
     }

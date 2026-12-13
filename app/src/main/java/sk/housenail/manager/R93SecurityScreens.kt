@@ -12,7 +12,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -66,15 +65,13 @@ private fun R93SecretField(label:String,value:String,onValue:(String)->Unit,enab
         }})
 }
 @Composable
-internal fun R93PasswordScreen(api:ApiClient,p:MainActivity.Palette,session:String,lifecycle:Lifecycle,onLogin:()->Unit){
+internal fun R93PasswordScreen(api:ApiClient,p:MainActivity.Palette,session:String,lifecycle:Lifecycle,window:android.view.Window,onLogin:()->Unit){
     val scope=rememberCoroutineScope()
-    val activity=LocalContext.current as? android.app.Activity
-    DisposableEffect(activity){
-        val window=activity?.window
+    DisposableEffect(window){
         val flag=android.view.WindowManager.LayoutParams.FLAG_SECURE
-        val alreadySecure=window?.attributes?.flags?.let{it and flag!=0}==true
-        window?.addFlags(flag)
-        onDispose{if(!alreadySecure)window?.clearFlags(flag)}
+        val alreadySecure=(window.attributes.flags and flag) != 0
+        window.addFlags(flag)
+        onDispose{if(!alreadySecure)window.clearFlags(flag)}
     }
     val credential=remember(session){runCatching{HNNativeSession.current()}.getOrNull()}
     var old by remember(session){mutableStateOf("")}

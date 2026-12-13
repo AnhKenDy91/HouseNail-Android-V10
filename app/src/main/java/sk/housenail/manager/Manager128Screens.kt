@@ -204,6 +204,7 @@ internal fun SmartPrintedLink128(
     onAssigned: (String) -> Unit, onLogin: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val credential=remember(paper,token){runCatching{HNNativeSession.current()}.getOrNull()}
     var preview by remember(paper, token) { mutableStateOf<PaperPreview128?>(null) }
     var busy by remember { mutableStateOf(false) }
     var confirm by remember(paper, token) { mutableStateOf(false) }
@@ -216,10 +217,14 @@ internal fun SmartPrintedLink128(
         busy = true
         status = "Đang kiểm tra thẻ và mã ghép…"
         try {
+            val t=credential?:throw ApiClient.AuthException()
+            val requestedAt=SystemClock.elapsedRealtime()
             val result = withContext(Dispatchers.IO) {
-                api.verifyOwnerSession()
-                api.call("adminSmartPrintedPreview", JSONArray().put(code).put(proof))
+                api.verifiedSessionScope();check(HNNativeSession.isCurrent(t))
+                require(R93PaperPolicy.unused(R93PaperReads.inspect(api,t,code),code)){"Thẻ không còn chưa sử dụng."}
+                api.callForSession(t,"adminSmartPrintedPreview", JSONArray().put(code).put(proof))
             }
+            check(HNNativeSession.isCurrent(t))
             val seconds = result.getInt("expiresIn")
             require(Manager128Policy.validExpiry(seconds))
             val cardId = result.getString("cardId")
@@ -227,9 +232,9 @@ internal fun SmartPrintedLink128(
             require(cardId.isNotBlank() && createdAt.isNotBlank())
             val cycle = result.getInt("cycleVisits")
             val total = result.getInt("totalVisits")
-            require(cycle >= 0 && total >= 0)
+            require(cycle in 0..5 && total >= cycle&&SystemClock.elapsedRealtime()<requestedAt+seconds*1000L)
             preview = PaperPreview128(cardId, createdAt, result.getString("name"), result.getString("phoneLast4"),
-                cycle, total, SystemClock.elapsedRealtime() + seconds * 1000L)
+                cycle, total, requestedAt + seconds * 1000L)
             status = "Kiểm tra tên khách và xác nhận ghép thẻ."
         } catch (e: CancellationException) { throw e }
         catch (_: ApiClient.AuthException) { onLogin() }
@@ -256,8 +261,14 @@ internal fun SmartPrintedLink128(
                         scope.launch {
                             try {
                                 val receipt = withContext(Dispatchers.IO) {
-                                    api.verifyOwnerSession()
-                                    api.call("adminSmartPrintedCommit", JSONArray().put(code).put(proof))
+                                    val t=credential?:throw ApiClient.AuthException()
+                                    api.verifiedSessionScope();check(HNNativeSession.isCurrent(t))
+                                    require(R93PaperPolicy.unused(R93PaperReads.inspect(api,t,code),code))
+                                    check(SystemClock.elapsedRealtime()<selected.deadline)
+                                    val result=api.callForSession(t,"adminSmartPrintedCommit",JSONArray().put(code).put(proof))
+                                    val stock=R93PaperReads.inspect(api,t,code)
+                                    require(stock.state=="active"&&stock.cardId==selected.cardId&&stock.createdAt==selected.createdAt&&HNNativeSession.isCurrent(t))
+                                    result
                                 }
                                 require(receipt.getString("cardId") == selected.cardId &&
                                     receipt.getString("createdAt") == selected.createdAt &&

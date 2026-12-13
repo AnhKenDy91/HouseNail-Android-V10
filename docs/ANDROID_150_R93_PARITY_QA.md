@@ -66,10 +66,16 @@ The IPA is not converted into an APK. Android remains native Kotlin/Compose, usi
 - Bounded encrypted booking observations detect a move or cancellation only when the same booking has a strictly higher verified version and changed time/date or canceled status. Missing rows, initial snapshots, unchanged schedules, and stale responses do not produce change alerts. FCM and polling use the same event identity; system alerts are suppressed for duplicate recorded events. Added pure Kotlin regression tests.
 - Still requires real FCM configuration, backend inbox contract verification and device/staging delivery tests. Device-local history is not a server delivery receipt.
 
+## Paper card assignment contract update
+- Replaced the legacy direct bind form with the exact iOS stock inspection and guest preview workflow, using expected card ID/issuance and confirmed guest payload. The UI distinguishes existing customers without accounts, account holders and conflicting/active stock. Static electronic QR attachment is allowed only after exact member identity and current paper status checks; it never replaces existing active paper. One-time proof mode uses the original request time for expiry and verifies final stock.
+- Both owner and staff can use verified assignment routes; only the owner can create, export or archive batches. Create/open/archive receipts are checked and stale/uncertain operations require rereading. New policy tests cover issuance and eligibility. All live write flows require staging tests; no real paper cards were activated during implementation.
+
+- CI run 49075089210 found a ContextCastToActivity lint error in password-screen screenshot protection. Replaced the cast with an explicit Activity window parameter, without disabling lint. Rebuild required.
+
 ## Release blockers / remaining parity work
 - Offline history/detail coverage, offline grant/UI lifecycle and durable SmartSync/report storage real-device verification. Native encrypted conditional cache and storage controls now implemented; still require device verification.
 - Other mutation reconciliation, manual-visit journal/receipt staging verification, permission refresh, assignment/actual attendance real-device and staging verification, all booking mutation/error paths.
-- Member detail/card visual and workflow parity (including account-linking and paper-card lifecycle), photo/camera device verification, scanner variants in paper-link flow, and exact member/QR visual and interaction parity.
+- Member detail/card visual and workflow parity (assignment/linking implemented, remaining lifecycle, printer settings and staging verification), photo/camera device verification, scanner variants in paper-link flow, and exact member/QR visual and interaction parity.
 - Server notification inbox and FCM routing/suppression (local fallback implemented), Smart Marketing staging and exact UI verification, settings pages and every iOS destination; full staff and owner report layouts, charts/export/reconciliation.
 - Side-by-side screenshots, accessibility/typography/theme comparison and native device functional regression for both roles. OS-native permission dialogs and system chrome may differ.
 - Shared backend R93 availability and verified staging test data; never treat an unavailable endpoint as a zero statistic.

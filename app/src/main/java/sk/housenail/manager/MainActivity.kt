@@ -136,6 +136,7 @@ class MainActivity : ComponentActivity() {
     }
     private var screen by mutableStateOf("main")
     private var printedCodeToBind by mutableStateOf<String?>(null)
+    private var printedDigitalScan by mutableStateOf<String?>(null)
     private var smartPaper by mutableStateOf<String?>(null)
     private var smartProof by mutableStateOf<String?>(null)
     private var qrPurpose = "member"
@@ -144,6 +145,8 @@ class MainActivity : ComponentActivity() {
 
     private fun openSmartLink(paper: String? = null) {
         if (!authenticated || !deviceUnlocked) return
+        printedDigitalScan=null
+        printedCodeToBind=null
         smartPaper = paper?.let(Manager128Policy::paperCode)
         smartProof = null
         selectedMember = null
@@ -549,7 +552,7 @@ class MainActivity : ComponentActivity() {
         editorPhone = ""
         editorEmail = ""
         editorNote = ""
-        printedCodeToBind = null
+        printedCodeToBind = null; printedDigitalScan=null
         smartPaper = null
         smartProof = null
         qrPurpose = "member"
@@ -707,11 +710,26 @@ class MainActivity : ComponentActivity() {
 
     private fun qrCurrent(request: QrRequest): Boolean =
         authenticated && r93Session == request.session && screen == request.route &&
-            tab == request.tabIndex && (request.purpose != "proof" || smartPaper == request.paper)
+            tab == request.tabIndex && (request.purpose != "proof" || smartPaper == request.paper) &&
+            (request.purpose != "assignment-digital" || printedCodeToBind==request.paper)
 
     private fun acceptQrResult(raw: String, request: QrRequest) {
         if (!qrCurrent(request)) return
         when (request.purpose) {
+            "assignment-paper" -> {
+                if(screen!="printed-cards"||staffAccount)return
+                val paper=memberIdentifier(raw)?.let(Manager128Policy::paperCode)
+                if(paper==null)toast("Hãy quét QR thẻ giấy HouseNail.")else{printedDigitalScan=null;printedCodeToBind=paper}
+            }
+            "assignment-digital" -> {
+                if(screen!="printed-cards"||printedCodeToBind==null)return
+                val proof=Manager128Policy.linkProof(raw)
+                if(proof!=null){val paper=printedCodeToBind;openSmartLink(paper);smartProof=proof}
+                else{
+                    val digital=memberIdentifier(raw)?.takeIf{it.matches(Regex("HN[A-F0-9]{32}"))}
+                    if(digital==null)toast("Hãy quét QR điện tử trong tài khoản khách.")else printedDigitalScan=digital
+                }
+            }
             "paper" -> {
                 if (screen != "smart-printed-link") return
                 smartProof = null
@@ -732,7 +750,7 @@ class MainActivity : ComponentActivity() {
     }
     private fun startQrPhoto(purpose: String = "member") {
         if (!authenticated || !deviceUnlocked) return
-        qrRequest = QrRequest(r93Session, purpose, smartPaper, screen, tab)
+        qrRequest = QrRequest(r93Session, purpose, if(purpose=="assignment-digital")printedCodeToBind else smartPaper, screen, tab)
         try {
             startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).apply {
                 type = "image/*"
@@ -746,7 +764,7 @@ class MainActivity : ComponentActivity() {
     private fun startQr(purpose: String = "member") {
         if (!authenticated || !deviceUnlocked) return
         qrPurpose = purpose
-        qrRequest = QrRequest(r93Session, purpose, smartPaper, screen, tab)
+        qrRequest = QrRequest(r93Session, purpose, if(purpose=="assignment-digital")printedCodeToBind else smartPaper, screen, tab)
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.CAMERA), 4102)
             return
@@ -825,7 +843,7 @@ class MainActivity : ComponentActivity() {
                         val tabState = rememberSaveableStateHolder()
                         Box(Modifier.padding(pad).fillMaxSize()) {
                             when {
-                                screen == "password" -> R93PasswordScreen(api,p,r93Session,lifecycle,::openLogin)
+                                screen == "password" -> R93PasswordScreen(api,p,r93Session,lifecycle,window,::openLogin)
                                 screen == "sessions" -> R93SessionsScreen(api,p,r93Session,lifecycle,::openLogin)
                                 screen == "inbox" -> R93InboxScreen(api,p,r93Session,lifecycle,::openLogin){row->
                                     if(authenticated&&deviceUnlocked){
@@ -853,10 +871,17 @@ class MainActivity : ComponentActivity() {
                                     }, ::openLogin
                                 )
                                 !staffAccount && screen == "staff-activity" -> StaffActivity128(api, ::openLogin)
-                                screen == "printed-cards" && (!staffAccount || printedCodeToBind?.let(Manager128Policy::paperCode) != null) ->
-                                    PrintedCards(api, printedCodeToBind, ::memberIdentifier, ::normalizePhone, { paper -> openSmartLink(paper) }, { id ->
-                                    screen = "main"; printedCodeToBind = null; selectedMember = id; memberRefresh++; loadMembers()
-                                }, ::openLogin)
+                                screen == "printed-cards" && printedCodeToBind?.let(Manager128Policy::paperCode)!=null ->
+                                    R93PaperAssignment(api,p,printedCodeToBind!!,printedDigitalScan,r93Session,lifecycle,
+                                        ::memberIdentifier,::normalizePhone,
+                                        {printedDigitalScan=null;startQr("assignment-digital")},
+                                        {printedDigitalScan=null;startQrPhoto("assignment-digital")},
+                                        {printedDigitalScan=null},{openSmartLink(printedCodeToBind)},
+                                        {id->screen="main";printedCodeToBind=null;printedDigitalScan=null;selectedMember=id;tab=3;memberRefresh++;loadMembers();toast("Đã xác nhận trạng thái thẻ giấy.")},::openLogin)
+                                !staffAccount && screen == "printed-cards" ->
+                                    PrintedCards(api,::memberIdentifier,
+                                        {paper->printedDigitalScan=null;printedCodeToBind=paper},
+                                        {startQr("assignment-paper")},{startQrPhoto("assignment-paper")},::openLogin)
                                 !staffAccount && screen == "marketing" -> R93MarketingScreen(api,p,lifecycle,r93Session,::openLogin)
                                 !staffAccount && screen == "staff-management" -> StaffManagementScreen(api, ::openLogin)
                                 !staffAccount && screen == "booking-hub" -> BookingOperationsHub(p)
@@ -999,7 +1024,7 @@ class MainActivity : ComponentActivity() {
                             reportSelected != null -> reportSelected = null
                             insightSelected != null -> insightSelected = null
                             else -> {
-                                smartProof = null; smartPaper = null; printedCodeToBind = null
+                                smartProof = null; smartPaper = null; printedCodeToBind = null; printedDigitalScan=null
                                 screen = "main"
                             }
                         }
@@ -1016,7 +1041,7 @@ class MainActivity : ComponentActivity() {
                 R93InboxButton(p,r93Session){
                     if(authenticated&&deviceUnlocked&&!editorOpen){
                         selectedBooking=null;selectedMember=null;reportSelected=null;insightSelected=null
-                        smartPaper=null;smartProof=null;printedCodeToBind=null;screen="inbox"
+                        smartPaper=null;smartProof=null;printedCodeToBind=null;printedDigitalScan=null;screen="inbox"
                     }
                 }
                 Row(Modifier.clip(CircleShape).background(p.accent.copy(alpha = .10f))
@@ -1054,7 +1079,7 @@ class MainActivity : ComponentActivity() {
                                 selectedBooking.let { if (it == null) tabBookingDetails.remove(tab) else tabBookingDetails[tab] = it }
                                 selectedMember.let { if (it == null) tabMemberDetails.remove(tab) else tabMemberDetails[tab] = it }
                                 tabScreens[tab] = if (screen == "inbox" || screen == "smart-printed-link" || (screen == "printed-cards" && printedCodeToBind != null)) "main" else screen
-                                smartPaper = null; smartProof = null; printedCodeToBind = null
+                                smartPaper = null; smartProof = null; printedCodeToBind = null; printedDigitalScan=null
                                 tab = i
                                 screen = tabScreens[i] ?: "main"
                                 selectedBooking = tabBookingDetails[i]
@@ -2152,7 +2177,7 @@ class MainActivity : ComponentActivity() {
             }
             item {
                 OutlinedButton(onClick = { openSmartLink() }, modifier = Modifier.fillMaxWidth()) { Text("Ghép thẻ giấy thông minh") }
-                if (!staffAccount) OutlinedButton(onClick = { printedCodeToBind = null; screen = "printed-cards" }, modifier = Modifier.fillMaxWidth()) { Text("Thẻ QR in sẵn") }
+                if (!staffAccount) OutlinedButton(onClick = { printedCodeToBind = null; printedDigitalScan=null; screen = "printed-cards" }, modifier = Modifier.fillMaxWidth()) { Text("Thẻ QR in sẵn") }
             }
             if (creatingCard) item {
                 CreateMemberCard(p) { cardId ->
@@ -2549,7 +2574,7 @@ class MainActivity : ComponentActivity() {
             if (unassignedPrinted) item {
                 Button(onClick = { openSmartLink(phone) }, enabled = !busy) { Text("Ghép thẻ giấy bằng QR từ app khách") }
                 OutlinedButton(onClick = {
-                    printedCodeToBind = phone; selectedMember = null; screen = "printed-cards"
+                    printedCodeToBind = phone; printedDigitalScan=null; selectedMember = null; screen = "printed-cards"
                 }, enabled = !busy) { Text("Gắn mã vừa quét bằng số điện thoại") }
             }
             card?.let { c ->
