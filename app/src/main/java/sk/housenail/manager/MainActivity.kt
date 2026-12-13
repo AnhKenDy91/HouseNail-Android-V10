@@ -128,10 +128,38 @@ class MainActivity : ComponentActivity() {
     private var themeName by mutableStateOf("mint")
     private var lastSync by mutableStateOf<String?>(null)
     private var dayReadError by mutableStateOf(false)
+    private var calendarNetwork: android.net.Network? = null
+    private var calendarConnectionEpoch by mutableLongStateOf(0L)
+    private var dayConfirmedEpoch = -1L
+    private var dayConfirmedAt = -1L
+    private var dayConfirmedTicket: HNNativeSession.Ticket? = null
+    private var dayFresh by mutableStateOf(false)
+    private fun validatedCalendarNetwork():android.net.Network? {
+        val manager=getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return null
+        val network=manager.activeNetwork ?: return null
+        return network.takeIf{manager.getNetworkCapabilities(it)?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)==true}
+    }
+    private fun dayCurrent():Boolean = authenticated && deviceUnlocked &&
+        HNNativeSession.isCurrent(dayConfirmedTicket) &&
+        R96ReadFreshness.current(calendarNetwork!=null&&validatedCalendarNetwork()==calendarNetwork,
+            dayConfirmedEpoch,calendarConnectionEpoch,dayConfirmedAt,android.os.SystemClock.elapsedRealtime(),90_000L,dayReadError)
+    private fun invalidateDayAuthority(){dayConfirmedAt=-1L;dayConfirmedTicket=null;dayFresh=false}
+    private fun currentBooking(b:JSONObject):Boolean = dayCurrent() && b.optString("date")==selectedDay.format(dayFmt) &&
+        bookings.any{it.optString("id")==b.optString("id")&&it.toString()==b.toString()}
+    private fun openVerifiedBooking(b:JSONObject) {
+        if(!authenticated||!deviceUnlocked||actionLoading)return
+        val id=b.optString("id");val date=runCatching{LocalDate.parse(b.optString("date"))}.getOrNull()
+        if(id.isBlank()||date==null){toast("Lịch chưa hợp lệ.");return}
+        if(currentBooking(b)){selectedBooking=b;selectedMember=null;return}
+        selectedBooking=null;selectedMember=null;tabBookingDetails.remove(1)
+        screen="main";tab=1;selectCalendarDay(date);pendingAlertBookingId=id;reloadDay()
+    }
     private fun dayCount(value: Int): String = if (lastSync == null) "—" else value.toString()
     private fun daySyncText(): String = when {
+        dayReadError && lastSync!=null -> "Bản xác nhận lúc $lastSync · chỉ xem"
         dayReadError -> "Chưa tải được lịch. Hãy đồng bộ lại."
-        dayLoading || lastSync == null -> "Đang kết nối dữ liệu"
+        lastSync == null -> "Đang kết nối dữ liệu"
+        !dayFresh -> "Bản xác nhận lúc $lastSync · chỉ xem"
         else -> "Đồng bộ lúc $lastSync"
     }
     private var screen by mutableStateOf("main")
@@ -269,8 +297,23 @@ class MainActivity : ComponentActivity() {
         } catch (e: Exception) {
             android.util.Log.e("HouseNailStartup", "Notification startup failed: " + e.javaClass.simpleName)
         }
+        calendarNetwork=validatedCalendarNetwork()
         setContent { HouseNailV10() }
         verifySession()
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED){
+                while(true){
+                    val next=validatedCalendarNetwork()
+                    if(next!=calendarNetwork){
+                        calendarNetwork=next;calendarConnectionEpoch++
+                        invalidateDayAuthority()
+                        if(authenticated&&deviceUnlocked&&next!=null)reloadDay()
+                    }
+                    dayFresh=dayCurrent()
+                    delay(1000L)
+                }
+            }
+        }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 while (true) {
@@ -336,6 +379,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun clearCalendarSnapshot() {
+        invalidateDayAuthority()
         bookings = emptyList()
         lastSync = null
         selectedBooking = null
@@ -364,22 +408,37 @@ class MainActivity : ComponentActivity() {
         if (!authenticated) return
         if (background && (dayRequestActive || actionLoading)) return
         dayRequestActive = true
-        dayLoading = !background || lastSync == null
-        dayReadError = false
+        dayLoading = lastSync == null
         val day = selectedDay.format(dayFmt)
         val generation = ++bookingLoadGeneration
+        val session=r93Session
+        val epoch=calendarConnectionEpoch
+        val network=validatedCalendarNetwork()
+        val startingTicket=runCatching{HNNativeSession.current()}.getOrElse{dayRequestActive=false;dayLoading=false;openLogin();return}
+        if(network==null){
+            invalidateDayAuthority();dayReadError=true;dayRequestActive=false;dayLoading=false
+            if(!background)toast("Mất kết nối. Dữ liệu đã xác minh chỉ để xem.")
+            return
+        }
         lifecycleScope.launch(Dispatchers.IO) {
             try {
+                check(HNNativeSession.isCurrent(startingTicket))
+                val identity=api.verifiedSessionScope()
+                check(HNNativeSession.isCurrent(startingTicket))
                 val arr = R93SmartReads.calendar(api,day,day)
                 val list = validatedDayRows(day, arr)
+                check(HNNativeSession.isCurrent(startingTicket)&&api.verifiedSessionScope()==identity&&HNNativeSession.isCurrent(startingTicket))
                 withContext(Dispatchers.Main) {
-                    if (!HNCalendarReadPolicy.accepts(day, selectedDay.format(dayFmt), generation, bookingLoadGeneration, authenticated)) return@withContext
-                    bookings = list
+                    if (!HNCalendarReadPolicy.accepts(day, selectedDay.format(dayFmt), generation, bookingLoadGeneration, authenticated)||
+                        session!=r93Session||epoch!=calendarConnectionEpoch||network!=validatedCalendarNetwork()||!HNNativeSession.isCurrent(startingTicket)) return@withContext
+                    if(bookings.map{it.toString()}!=list.map{it.toString()})bookings=list
                     dayReadError = false
+                    dayConfirmedTicket=startingTicket;dayConfirmedAt=android.os.SystemClock.elapsedRealtime();dayConfirmedEpoch=epoch;dayFresh=dayCurrent()
                     if (!staffAccount) HouseNailTodayWidget.save(this@MainActivity, day, list)
                     val openID = selectedBooking?.optString("id")
                     if (!openID.isNullOrEmpty()) {
-                        selectedBooking = list.firstOrNull { it.optString("id") == openID }
+                        val latest=list.firstOrNull { it.optString("id") == openID }
+                        if(selectedBooking?.toString()!=latest?.toString())selectedBooking=latest
                     }
                     val latestById = list.associateBy { it.optString("id") }
                     for (key in tabBookingDetails.keys.toList()) {
@@ -389,11 +448,13 @@ class MainActivity : ComponentActivity() {
                     lastSync = java.time.LocalTime.now(zone).format(DateTimeFormatter.ofPattern("HH:mm"))
                     val id = pendingAlertBookingId
                     if (!id.isNullOrBlank()) {
-                        selectedBooking = list.firstOrNull { it.optString("id") == id }
-                        selectedBooking?.let { bookingFilter = bookingCategory(it) }
-                        if(selectedBooking==null)toast("Lịch không còn trong ngày đã xác minh hoặc bạn không có quyền xem.")
-                        bookingSearch = ""
                         pendingAlertBookingId = null
+                        if(tab==1&&screen=="main"){
+                            selectedBooking = list.firstOrNull { it.optString("id") == id }
+                            selectedBooking?.let { bookingFilter = bookingCategory(it) }
+                            if(selectedBooking==null)toast("Lịch không còn trong ngày đã xác minh hoặc bạn không có quyền xem.")
+                            bookingSearch = ""
+                        }
                     }
                 }
             } catch (_: ApiClient.AuthException) {
@@ -403,7 +464,9 @@ class MainActivity : ComponentActivity() {
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     if (HNCalendarReadPolicy.accepts(day, selectedDay.format(dayFmt), generation, bookingLoadGeneration, authenticated)) {
-                        clearCalendarSnapshot()
+                        val retain=R96ReadFreshness.retainTransportFailure(session==r93Session&&HNNativeSession.isCurrent(startingTicket),e is java.io.IOException)
+                        invalidateDayAuthority()
+                        if(!retain)clearCalendarSnapshot()
                         dayReadError = true
                         if (!background) toast("Không tải được lịch. Hãy đồng bộ lại.")
                     }
@@ -508,21 +571,32 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun mutate(action: String, args: JSONArray, success: String) {
+        val booking=selectedBooking ?: return
+        val ticket=dayConfirmedTicket
+        if(actionLoading||ticket==null||!currentBooking(booking)||args.optString(0)!=booking.optString("id")){
+            toast("Hãy đồng bộ lịch trước khi thao tác.");return
+        }
+        val session=r93Session
         actionLoading = true
+        invalidateDayAuthority()
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                api.call(action, args)
+                api.callForSession(ticket,action,args)
                 withContext(Dispatchers.Main) {
+                    if(session!=r93Session||!HNNativeSession.isCurrent(ticket))return@withContext
                     toast(success)
                     selectedBooking = null
                     reloadDay()
                 }
             } catch (_: ApiClient.AuthException) {
-                withContext(Dispatchers.Main) { openLogin() }
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) { toast(e.message ?: "Chưa hoàn tất.") }
+                withContext(Dispatchers.Main) { if(session==r93Session)openLogin() }
+            } catch(e:kotlinx.coroutines.CancellationException){throw e}
+            catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    if(session==r93Session){toast("Chưa xác nhận được thao tác. Tải lại lịch trước khi thử lại.");reloadDay()}
+                }
             } finally {
-                withContext(Dispatchers.Main) { actionLoading = false }
+                withContext(Dispatchers.Main) { if(session==r93Session)actionLoading = false }
             }
         }
     }
@@ -1345,7 +1419,7 @@ class MainActivity : ComponentActivity() {
 
     private fun openBookingEditor(moving: JSONObject? = null) {
         if(!authenticated||!deviceUnlocked||actionLoading) return
-        if(moving!=null && (dayReadError || lastSync==null)){toast("Hãy đồng bộ lịch trước khi đổi giờ.");return}
+        if(moving!=null && !currentBooking(moving)){toast("Hãy đồng bộ lịch trước khi đổi giờ.");return}
         editorRequestGeneration++
         editorMoving = moving
         editorDate = moving?.optString("date")?.let { runCatching { LocalDate.parse(it) }.getOrNull() } ?: selectedDay
@@ -1461,7 +1535,8 @@ class MainActivity : ComponentActivity() {
         val phone = editorPhone.trim()
         if (editorBusy || editorNeedsVerification || editorSlotsBusy || editorTime !in editorSlots) return
         val minutes = editorServices.firstOrNull { it.optString("id") == editorServiceId }?.optInt("minutes") ?: 0
-        if (moving != null && moving.optInt("version", -1) < 0) {
+        if(validatedCalendarNetwork()==null){editorError="Mất kết nối. Kiểm tra lại giờ trống trước khi lưu.";return}
+        if (moving != null && (moving.optInt("version", -1) < 0 || !currentBooking(moving))) {
             editorError = "Hãy tải lại lịch trước khi đổi giờ."
             return
         }
@@ -1470,6 +1545,7 @@ class MainActivity : ComponentActivity() {
             editorError = "Nhập tên và số điện thoại hợp lệ."
             return
         }
+        val ticket=runCatching{HNNativeSession.current()}.getOrElse{openLogin();return}
         editorBusy = true
         editorError = ""
         val day = editorDate.format(dayFmt)
@@ -1496,7 +1572,8 @@ class MainActivity : ComponentActivity() {
         }
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                val receipt = api.call(action, args)
+                val receipt = api.callForSession(ticket,action,args)
+                check(HNNativeSession.isCurrent(ticket))
                 val id = receipt.opt("id") as? String
                 if (id.isNullOrBlank() || receipt.optString("date") != day || receipt.optString("time") != time ||
                     receipt.optInt("guestCount", -1) != expectedGuests ||
@@ -1761,7 +1838,7 @@ class MainActivity : ComponentActivity() {
                 HorizontalDivider(color = p.border)
                 Spacer(Modifier.height(10.dp))
             }
-            Row(Modifier.clickable { selectedBooking = b }, horizontalArrangement = Arrangement.spacedBy(14.dp),
+            Row(Modifier.clickable { openVerifiedBooking(b) }, horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalAlignment = Alignment.Top) {
                 Column(Modifier.width(60.dp).clip(RoundedCornerShape(14.dp))
                         .background(p.accent.copy(alpha=.08f)).padding(vertical=12.dp),
@@ -1796,7 +1873,7 @@ class MainActivity : ComponentActivity() {
             if(phone!=null && matchesCalendarFilter(b, "Cần phục vụ")) {
                 Spacer(Modifier.height(10.dp))
                 HorizontalDivider(color=p.border)
-                TextButton(onClick={ selectedMember=phone; tab=3 }) {
+                TextButton(onClick={ if(currentBooking(b)){selectedMember=phone;tab=3}else openVerifiedBooking(b) }) {
                     Icon(Icons.Default.CreditCard, null, modifier=Modifier.size(16.dp))
                     Spacer(Modifier.width(5.dp))
                     Text("Tích điểm / Quản lý thẻ", fontSize=12.sp)
@@ -1823,6 +1900,22 @@ class MainActivity : ComponentActivity() {
         var showAssignment by remember(id,r93Session) { mutableStateOf(false) }
         var updating by remember(id) { mutableStateOf(false) }
         val bookingScope = rememberCoroutineScope()
+        val canAct=dayFresh&&currentBooking(b)
+        if(!canAct){
+            // Preserve a separate read-only view; never render old operation or reward controls.
+            LaunchedEffect(id,canAct){confirmCancel=false;confirmOutcome=false;confirmComplete=false;confirmBookingReward=false;confirmUndoAttendance=false;showAssignment=false;rewardToken=null}
+            Column(Modifier.fillMaxWidth().padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
+                Text("Bản xác nhận trước · chỉ xem",fontWeight=FontWeight.Bold,color=p.secondary)
+                VIPPanel(p){
+                    Text(displayName(b),fontSize=22.sp,fontWeight=FontWeight.SemiBold,color=p.ink)
+                    LabelLine(p,"Dịch vụ",b.optString("service"))
+                    LabelLine(p,"Ngày",b.optString("date")+" · "+b.optString("time")+"–"+b.optString("endTime"))
+                    StatusPill(p,b)
+                }
+                OutlinedButton(onClick={openVerifiedBooking(b)},modifier=Modifier.fillMaxWidth()){Text("Xác minh lại lịch")}
+            }
+            return
+        }
         val stage = b.optString("serviceStage", "pending")
         val date = runCatching { LocalDate.parse(b.optString("date")) }.getOrNull()
         val today = LocalDate.now(zone)
@@ -1832,30 +1925,33 @@ class MainActivity : ComponentActivity() {
                 (start != null && !start.isAfter(LocalTime.now(zone)))))
         )
         fun saveStage(next: String) {
-            if (updating) return
+            val ticket=dayConfirmedTicket ?: return
+            if (updating || !currentBooking(b)) return
             updating = true
             bookingScope.launch {
                 try {
                     val fields = JSONObject().put("id", b.optString("id"))
                         .put("revision", revision).put("stage", next)
                     if (guarded) fields.put("expectedVersion", version)
-                    val result = withContext(Dispatchers.IO) { api.call("adminOperationSave", JSONArray().put(fields)) }
+                    val result = withContext(Dispatchers.IO) { api.callForSession(ticket,"adminOperationSave", JSONArray().put(fields)) }
+                    check(HNNativeSession.isCurrent(ticket))
                     if (result.optString("id") != b.optString("id") || result.optString("stage") != next) {
                         toast("Máy chủ chưa xác nhận trạng thái mới.")
                     }
-                    reloadDay()
+                    invalidateDayAuthority();reloadDay()
                 } catch (_: ApiClient.AuthException) {
                     openLogin()
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    toast(e.message ?: "Không cập nhật được trạng thái.")
-                    reloadDay()
+                    toast("Chưa xác nhận được trạng thái. Tải lại lịch trước khi thử lại.")
+                    invalidateDayAuthority();reloadDay()
                 } finally { updating = false }
             }
         }
         fun complete(reward: Boolean) {
-            if (updating || !started || !matchesCalendarFilter(b, "Cần phục vụ")) return
+            val ticket=dayConfirmedTicket ?: return
+            if (updating || !currentBooking(b) || !started || !matchesCalendarFilter(b, "Cần phục vụ")) return
             updating = true
             bookingScope.launch {
                 try {
@@ -1865,8 +1961,9 @@ class MainActivity : ComponentActivity() {
                         if (reward) options.put("rewardToken", requireNotNull(rewardToken) { "Tải lại lịch để xác nhận ưu đãi." })
                     }
                     val result = withContext(Dispatchers.IO) {
-                        api.call("adminCompleteBooking", JSONArray().put(b.optString("id")).put(options))
+                        api.callForSession(ticket,"adminCompleteBooking", JSONArray().put(b.optString("id")).put(options))
                     }
+                    check(HNNativeSession.isCurrent(ticket))
                     if (result.optBoolean("confirmationRequired")) {
                         if (guarded) {
                             rewardToken = result.optString("rewardToken").takeIf { it.matches(Regex("[a-f0-9]{64}")) }
@@ -1874,19 +1971,19 @@ class MainActivity : ComponentActivity() {
                         }
                         confirmBookingReward = true
                     } else if (result.optString("id") == b.optString("id")) {
-                        reloadDay()
+                        invalidateDayAuthority();reloadDay()
                         memberRefresh++
                     } else {
                         toast("Chưa xác nhận được mã lịch đã cập nhật.")
-                        reloadDay()
+                        invalidateDayAuthority();reloadDay()
                     }
                 } catch (_: ApiClient.AuthException) {
                     openLogin()
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    toast(e.message ?: "Chưa xác nhận được hoàn thành lịch.")
-                    reloadDay()
+                    toast("Chưa xác nhận được hoàn thành lịch. Kiểm tra lại trước khi thử.")
+                    invalidateDayAuthority();reloadDay()
                 } finally { updating = false }
             }
         }
@@ -3715,6 +3812,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        calendarConnectionEpoch++
+        invalidateDayAuthority()
         offlineAccess=null
         if (lockEnabled) deviceUnlocked = false
         super.onStop()
@@ -4767,7 +4866,7 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun UpcomingRow(p: Palette, b: JSONObject) {
-        Row(Modifier.fillMaxWidth().clickable { selectedBooking = b }.padding(vertical = 13.dp), horizontalArrangement = Arrangement.spacedBy(13.dp), verticalAlignment = Alignment.Top) {
+        Row(Modifier.fillMaxWidth().clickable { openVerifiedBooking(b) }.padding(vertical = 13.dp), horizontalArrangement = Arrangement.spacedBy(13.dp), verticalAlignment = Alignment.Top) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(55.dp)) {
                 Text(b.optString("time"), fontWeight = FontWeight.SemiBold, color = p.accent)
                 Spacer(Modifier.height(6.dp))
