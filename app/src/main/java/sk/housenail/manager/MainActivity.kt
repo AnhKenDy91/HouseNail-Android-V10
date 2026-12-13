@@ -696,6 +696,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleBookingAlert(next: Intent?) {
+        if(next?.getBooleanExtra("hn_open_manager_inbox",false)==true){
+            next.removeExtra("hn_open_manager_inbox")
+            pendingAlertBookingId=null;selectedBooking=null;selectedMember=null
+            screen="inbox"
+            return
+        }
         if (next?.action == HouseNailTodayWidget.OPEN_TODAY) {
             pendingAlertBookingId = null
             selectCalendarDay(LocalDate.now(zone))
