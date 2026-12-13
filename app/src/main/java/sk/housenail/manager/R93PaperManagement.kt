@@ -105,11 +105,22 @@ internal fun R93PaperManagement(
                     check(HNNativeSession.isCurrent(t)&&api.verifiedSessionScope()==identity)
                     val args=JSONArray().put(id).put(issued).put(qr)
                     if(revoke)args.put(why)
-                    val receipt=R93PaperManagementReader.decode(api.callForSession(t,if(revoke)"adminPrintedRevoke" else "adminPrintedAttach",args),id,issued)
-                    require(R93PaperPolicy.transition(before,receipt,qr,revoke))
-                    val next=R93PaperManagementReader.read(api,t,id,issued)
-                    require(R93PaperPolicy.transition(before,next,qr,revoke)&&HNNativeSession.isCurrent(t)&&api.verifiedSessionScope()==identity)
-                    next
+                    try {
+                        val receipt=R93PaperManagementReader.decode(api.callForSession(t,if(revoke)"adminPrintedRevoke" else "adminPrintedAttach",args),id,issued)
+                        require(R93PaperPolicy.transition(before,receipt,qr,revoke))
+                        val next=R93PaperManagementReader.read(api,t,id,issued)
+                        require(R93PaperPolicy.transition(before,next,qr,revoke)&&HNNativeSession.isCurrent(t)&&api.verifiedSessionScope()==identity)
+                        next
+                    }catch(original:Exception){
+                        if(original is CancellationException||original is ApiClient.AuthException)throw original
+                        check(HNNativeSession.isCurrent(t)&&api.verifiedSessionScope()==identity)
+                        val observed=R93PaperManagementReader.read(api,t,id,issued)
+                        val stock=R93PaperReads.inspect(api,t,qr)
+                        val exact=if(revoke)stock.state=="retired" else stock.state=="active"&&stock.cardId==id&&stock.createdAt==issued
+                        if(!exact||!R93PaperPolicy.transition(before,observed,qr,revoke))throw original
+                        check(HNNativeSession.isCurrent(t)&&api.verifiedSessionScope()==identity)
+                        observed
+                    }
                 }
                 if(HNNativeSession.isCurrent(t)){
                     if(active){install(result);message=if(revoke)"Đã khóa riêng QR giấy." else "Đã liên kết thẻ giấy."}

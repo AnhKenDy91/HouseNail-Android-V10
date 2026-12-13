@@ -94,6 +94,10 @@ final class ApiClient {
         return callInternal(action,args,true,expected,null);
     }
 
+    static class ReportWarmingException extends Exception {
+        ReportWarmingException(String message) { super(message); }
+    }
+
     static class OptionalReadRejected extends Exception {
         OptionalReadRejected() { super("SMART_SYNC_INVALID"); }
     }
@@ -144,6 +148,13 @@ final class ApiClient {
                 String reason=envelope.optString("error","Máy chủ từ chối yêu cầu.");
                 if(tags!=null&&HNCoreReadPolicyR105.optionalProtocolRejected(action,code,
                     envelope.optString("code",""),reason)) throw new OptionalReadRejected();
+                String errorCode=envelope.optString("code","");
+                if(Arrays.asList("adminBusinessReportBundle","adminReportOverviewCompare").contains(action)&&
+                    R105ReportRetry.INSTANCE.permits(errorCode,code))throw new ReportWarmingException(reason);
+                if(errorCode.equals("PAPER_OPERATION_FAILED")){
+                    String requestId=envelope.optString("requestId","");
+                    if(requestId.matches("[0-9a-fA-F-]{36}"))reason += " · Mã lỗi: " + requestId;
+                }
                 throw new Exception(reason);
             }
             if (cache != null && code == 200) {

@@ -18,7 +18,12 @@ internal class R93ReportReader(private val api: ApiClient) {
         val scope = api.verifiedSessionScope()
         check(scope.startsWith("owner\n")) { "Chỉ chủ tiệm được xem báo cáo." }
         val ticket=HNNativeSession.current()
-        val result = api.callForSession(ticket,action,args)
+        val result = try { api.callForSession(ticket,action,args) }
+        catch(e:ApiClient.ReportWarmingException){
+            Thread.sleep(1000)
+            check(HNNativeSession.isCurrent(ticket)&&api.verifiedSessionScope()==scope)
+            api.callForSession(ticket,action,args)
+        }
         check(HNNativeSession.isCurrent(ticket)&&api.verifiedSessionScope() == scope) { "Phiên đã thay đổi. Hãy tải lại." }
         return result
     }
@@ -42,7 +47,12 @@ internal class R93ReportReader(private val api: ApiClient) {
         fun load(known:String?):JSONObject {
             val args=JSONArray().put(from).put(to)
             if(known!=null)args.put(known)
-            return api.callForSession(credential,"adminBusinessReportBundle",args)
+            return try { api.callForSession(credential,"adminBusinessReportBundle",args) }
+            catch(e:ApiClient.ReportWarmingException){
+                Thread.sleep(1000)
+                check(current())
+                api.callForSession(credential,"adminBusinessReportBundle",args)
+            }
         }
         val known=if(force)null else prior?.entry?.version
         val response=load(known)

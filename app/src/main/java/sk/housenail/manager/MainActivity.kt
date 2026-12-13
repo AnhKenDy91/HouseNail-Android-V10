@@ -1089,10 +1089,7 @@ class MainActivity : ComponentActivity() {
                 if (editorOpen && authenticated && deviceUnlocked) BookingEditor(p)
                 val message=feedbackMessage
                 if(message!=null && feedbackSession==r93Session && deviceUnlocked && !loginInFlight) {
-                    AlertDialog(onDismissRequest={feedbackMessage=null},
-                        title={Text("HouseNail",fontWeight=FontWeight.SemiBold)},
-                        text={Text(message,fontSize=15.sp,color=p.ink)},
-                        confirmButton={TextButton(onClick={feedbackMessage=null}){Text("Đóng")}})
+                    R105FeedbackDialog(p,message){feedbackMessage=null}
                 }
             }
         }
@@ -5295,6 +5292,43 @@ class MainActivity : ComponentActivity() {
                 authenticated = false
                 actionLoading = false
                 openLogin()
+            }
+        }
+    }
+
+    @Composable
+    private fun R105FeedbackDialog(p: Palette, message: String, dismiss: () -> Unit) {
+        val kind=R105FeedbackKind.classify(message)
+        val tint=when(kind){
+            R105FeedbackKind.Success,R105FeedbackKind.Information->p.accent
+            R105FeedbackKind.Warning->Color(0xFFB77924)
+            R105FeedbackKind.Error->MaterialTheme.colorScheme.error
+        }
+        val symbol=when(kind){
+            R105FeedbackKind.Success->Icons.Default.CheckCircle
+            R105FeedbackKind.Information->Icons.Default.Info
+            R105FeedbackKind.Warning->Icons.Default.Warning
+            R105FeedbackKind.Error->Icons.Default.Error
+        }
+        Dialog(onDismissRequest=dismiss){
+            Surface(shape=RoundedCornerShape(22.dp),color=p.surface,contentColor=p.ink,
+                shadowElevation=12.dp,modifier=Modifier.fillMaxWidth().widthIn(max=480.dp)){
+                Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
+                    Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){
+                        Box(Modifier.size(42.dp).clip(RoundedCornerShape(14.dp)).background(tint.copy(alpha=0.10f)),contentAlignment=Alignment.Center){
+                            Icon(symbol,null,tint=tint,modifier=Modifier.size(22.dp))
+                        }
+                        Text(kind.label,fontWeight=FontWeight.SemiBold,fontSize=17.sp,color=p.ink,modifier=Modifier.weight(1f))
+                        IconButton(onClick=dismiss){Icon(Icons.Default.Close,"Đóng thông báo",tint=p.secondary)}
+                    }
+                    Column(Modifier.fillMaxWidth().heightIn(max=220.dp).verticalScroll(rememberScrollState())){
+                        SelectionContainer{Text(message,fontSize=15.sp,lineHeight=22.sp,color=p.ink)}
+                    }
+                    Button(onClick=dismiss,modifier=Modifier.fillMaxWidth(),shape=RoundedCornerShape(12.dp),
+                        colors=ButtonDefaults.buttonColors(containerColor=p.accent)){
+                        Text("Đóng",fontWeight=FontWeight.SemiBold)
+                    }
+                }
             }
         }
     }

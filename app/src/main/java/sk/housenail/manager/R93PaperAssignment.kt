@@ -36,6 +36,27 @@ private fun JSONObject.paperInt(key:String):Int{
     return n.toInt().also{require(it.toDouble()==n.toDouble())}
 }
 internal object R93PaperReads {
+    // At most one reconciliation attempt, only authoritative reads. Do not
+    // retry the write or accept a different card/issuance after an error.
+    fun reconcile(api:ApiClient,ticket:HNNativeSession.Ticket,paper:String,
+                  expectedID:String,expectedIssuance:String?,newGuestName:String?,
+                  scope:String):String? {
+        check(HNNativeSession.isCurrent(ticket)&&api.verifiedSessionScope()==scope)
+        val observed=inspect(api,ticket,paper)
+        if(observed.state!="active"||observed.cardId!=expectedID||
+            !R93PaperPolicy.validIdentity(observed.createdAt)||
+            (expectedIssuance!=null&&observed.createdAt!=expectedIssuance))return null
+        val issued=checkNotNull(observed.createdAt)
+        val linked=api.callForSession(ticket,"adminPrintedStatus",JSONArray().put(expectedID).put(issued))
+        val active=linked.optJSONObject("active")
+        val verified=R105PaperRecoveryPolicy.matches(paper,expectedID,expectedIssuance,newGuestName,
+            observed.code,observed.state,observed.cardId,observed.createdAt,active?.paperString("code"),
+            linked.paperString("cardId"),linked.paperString("createdAt"),linked.paperFlag("locked"),
+            active?.paperOptional("linkedAt"),linked.paperOptional("name"))
+        check(HNNativeSession.isCurrent(ticket)&&api.verifiedSessionScope()==scope)
+        return if(verified)expectedID else null
+    }
+
     fun inspect(api:ApiClient,ticket:HNNativeSession.Ticket,paper:String):Stock{
         require(Manager128Policy.paperCode(paper)==paper)
         val r=api.callForSession(ticket,"adminPrintedInspect",JSONArray().put(paper))
@@ -179,6 +200,10 @@ internal fun R93PaperAssignment(api:ApiClient,p:MainActivity.Palette,paper:Strin
             try{
                 val identity=verified(t)
                 val id=withContext(Dispatchers.IO){
+                    val wantedID=if(which=="guest")checkNotNull(g).let{it.cardId?:it.phone} else checkNotNull(d).cardId
+                    val wantedIssuance=if(which=="guest")checkNotNull(g).createdAt else checkNotNull(d).createdAt
+                    val newGuestName=if(which=="guest"&&g?.state=="new")label else null
+                    try{
                     check(R93PaperPolicy.unused(R93PaperReads.inspect(api,t,paper),paper)){"Thẻ không còn chưa sử dụng."}
                     val expectedId:String
                     val expectedCreated:String
@@ -208,6 +233,11 @@ internal fun R93PaperAssignment(api:ApiClient,p:MainActivity.Palette,paper:Strin
                     check(result.state=="active"&&result.cardId==expectedId&&result.createdAt==expectedCreated&&
                         current(t)&&api.verifiedSessionScope()==identity)
                     expectedId
+                    }catch(original:Exception){
+                        if(original is CancellationException||original is ApiClient.AuthException)throw original
+                        R93PaperReads.reconcile(api,t,paper,wantedID,wantedIssuance,newGuestName,identity)
+                            ?:throw original
+                    }
                 }
                 if(current(t)&&foreground){onAssigned(id)}
                 else message="Đã nhận phản hồi. Quét lại QR để mở hồ sơ."

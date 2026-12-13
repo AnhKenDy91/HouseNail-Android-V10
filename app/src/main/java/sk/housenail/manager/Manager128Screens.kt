@@ -260,19 +260,25 @@ internal fun SmartPrintedLink128(
                         busy = true
                         scope.launch {
                             try {
-                                val receipt = withContext(Dispatchers.IO) {
+                                withContext(Dispatchers.IO) {
                                     val t=credential?:throw ApiClient.AuthException()
-                                    api.verifiedSessionScope();check(HNNativeSession.isCurrent(t))
-                                    require(R93PaperPolicy.unused(R93PaperReads.inspect(api,t,code),code))
-                                    check(SystemClock.elapsedRealtime()<selected.deadline)
-                                    val result=api.callForSession(t,"adminSmartPrintedCommit",JSONArray().put(code).put(proof))
-                                    val stock=R93PaperReads.inspect(api,t,code)
-                                    require(stock.state=="active"&&stock.cardId==selected.cardId&&stock.createdAt==selected.createdAt&&HNNativeSession.isCurrent(t))
-                                    result
+                                    val identity=api.verifiedSessionScope();check(HNNativeSession.isCurrent(t))
+                                    try{
+                                        require(R93PaperPolicy.unused(R93PaperReads.inspect(api,t,code),code))
+                                        check(SystemClock.elapsedRealtime()<selected.deadline)
+                                        val receipt=api.callForSession(t,"adminSmartPrintedCommit",JSONArray().put(code).put(proof))
+                                        require(receipt.getString("cardId")==selected.cardId &&
+                                            receipt.getString("createdAt")==selected.createdAt &&
+                                            receipt.optJSONObject("active")?.optString("code")==code)
+                                        val stock=R93PaperReads.inspect(api,t,code)
+                                        require(stock.state=="active"&&stock.cardId==selected.cardId&&stock.createdAt==selected.createdAt&&
+                                            HNNativeSession.isCurrent(t)&&api.verifiedSessionScope()==identity)
+                                    }catch(original:Exception){
+                                        if(original is CancellationException||original is ApiClient.AuthException)throw original
+                                        if(R93PaperReads.reconcile(api,t,code,selected.cardId,selected.createdAt,null,identity)==null)throw original
+                                    }
                                 }
-                                require(receipt.getString("cardId") == selected.cardId &&
-                                    receipt.getString("createdAt") == selected.createdAt &&
-                                    receipt.optJSONObject("active")?.optString("code") == code)
+                                check(credential?.let(HNNativeSession::isCurrent)==true)
                                 clearToken()
                                 onAssigned(selected.cardId)
                             } catch (e: CancellationException) { throw e }
