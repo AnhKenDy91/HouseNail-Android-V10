@@ -311,7 +311,7 @@ object BookingAlerts {
                 if(generation!=grantGeneration.get()||!HNNativeSession.isCurrent(ticket))return@execute
                 ApiClient().verifiedSessionScope()
                 if(generation!=grantGeneration.get()||!HNNativeSession.isCurrent(ticket)||!fcmServerRegistered(ctx))return@execute
-                if(!id.startsWith("fcm_test_")){checkNow(ctx);return@execute}
+                if(!id.startsWith("fcm_test_")){R97SharedInboxReader.signal();checkNow(ctx);return@execute}
                 val p=prefs(ctx)
                 val seen=p.getStringSet(KEY_SEEN,emptySet())?.toMutableSet()?:mutableSetOf()
                 if(seen.add(id)){
@@ -320,6 +320,37 @@ object BookingAlerts {
                         post(ctx,id,"","","Thông báo thử","Kiểm tra FCM HouseNail",false)
                 }
             }catch(_:Exception){/* Periodic verified polling remains available. */}
+        }
+    }
+
+    /** A member push is only a hint; no member credentials arrive through FCM. */
+    fun receiveFcmMember(context:Context,memberId:String){
+        if(!R97InboxPolicy.uuid.matches(memberId)||!enabled(context)||!loggedIn(context))return
+        val ctx=context.applicationContext
+        val generation=grantGeneration.get()
+        val ticket=currentTicket()?:return
+        grantQueue.execute{
+            try{
+                if(generation!=grantGeneration.get()||!HNNativeSession.isCurrent(ticket))return@execute
+                val api=ApiClient()
+                api.verifiedSessionScope()
+                if(!fcmServerRegistered(ctx)||generation!=grantGeneration.get()||!HNNativeSession.isCurrent(ticket))return@execute
+                val page=R97SharedInboxReader.read(api,ticket)?:return@execute
+                R97SharedInboxReader.signal()
+                val item=page.items.singleOrNull{it.event=="member_card_created"&&it.memberId==memberId&&!it.read}?:return@execute
+                synchronized(this){
+                    if(generation!=grantGeneration.get()||!HNNativeSession.isCurrent(ticket)||!fcmServerRegistered(ctx)||!canNotify(ctx))return@synchronized
+                    val p=prefs(ctx)
+                    val key="member:"+page.scope+":"+item.id
+                    val prior=runCatching{JSONArray(p.getString(KEY_CHANGE_SEEN,"[]")?:"[]")}.getOrElse{JSONArray()}
+                    if((0 until prior.length()).any{prior.optString(it)==key})return@synchronized
+                    val recent=JSONArray()
+                    for(i in maxOf(0,prior.length()-99) until prior.length())recent.put(prior.optString(i))
+                    recent.put(key)
+                    p.edit().putString(KEY_CHANGE_SEEN,recent.toString()).apply()
+                    post(ctx,"member_"+item.id,"","","Có thẻ thành viên mới","Mở hộp thư để xác minh chi tiết.",false,"member_card_created")
+                }
+            }catch(_:Exception){/* Periodic inbox reads can recover the authoritative event. */}
         }
     }
 
@@ -346,6 +377,7 @@ object BookingAlerts {
             } catch (_: Exception) {
                 return@execute
             }
+            R97SharedInboxReader.signal()
             val status = if (event == "cancel") "cancelled" else "active"
             for (index in 0 until rows.length()) {
                 val booking = rows.optJSONObject(index) ?: continue
@@ -392,6 +424,7 @@ object BookingAlerts {
             summary -> "HouseNail · Nhiều lịch hẹn mới"
             event == "move" -> "HouseNail · Khách đổi lịch"
             event == "cancel" -> "HouseNail · Lịch hẹn đã hủy"
+            event == "member_card_created" -> "HouseNail · Thẻ thành viên mới"
             else -> "HouseNail · Lịch hẹn mới"
         }
         val detail = if (summary) name else
@@ -399,9 +432,12 @@ object BookingAlerts {
                 .filter { it.isNotBlank() }.joinToString(" · ")
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
-            putExtra("hn_from_booking_alert", true)
-            putExtra("hn_booking_date", date)
-            putExtra("hn_booking_id", id)
+            if(event=="member_card_created")putExtra("hn_open_manager_inbox",true)
+            else{
+                putExtra("hn_from_booking_alert",true)
+                putExtra("hn_booking_date",date)
+                putExtra("hn_booking_id",id)
+            }
         }
         val notificationId = "$event:$id".hashCode() and Int.MAX_VALUE
         val pi = PendingIntent.getActivity(
