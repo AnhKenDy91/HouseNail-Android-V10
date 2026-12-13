@@ -14,8 +14,14 @@ The IPA is not converted into an APK. Android remains native Kotlin/Compose, usi
 - QR image selection and local decoding, with input size limits, rejection of multiple distinct codes and session/route checks; camera and photo paths require real-device tests.
 - Policy unit tests and debug lint/build workflow.
 
+## Native authentication and encrypted read cache update
+- Native Android sign-in replaces the legacy WebView login. Session token is stored using Android Keystore AES-GCM in the no-backup directory; no password is persisted.
+- Authenticated conditional read cache implements the R93 readCache known-version protocol, exact action allowlist, encrypted records, size and expiry checks, and no use of unconfirmed disk candidates.
+- Native storage/sync settings for owner and staff; cache clearing does not modify server data. Main activity action feedback is centered and dismissible.
+- QA must verify the Android login header and session cookie against the real backend, account switching, permission revocation, expired tokens and renewal races.
+
 ## Release blockers / remaining parity work
-- Encrypted durable cache, delta/change-token sync, cache status/clear controls, iOS offline access grants and lifecycle/session invalidation equivalence.
+- Full smartSync row-delta integration, offline display grants, report snapshot persistence and complete lifecycle/session invalidation equivalence. Native encrypted conditional cache and storage controls now implemented; still require device verification.
 - Durable write journal/idempotency/reconciliation, permission refresh, staff assignments and actual people editing parity, all booking mutation/error paths.
 - Member detail/card visual and workflow parity (including account-linking and paper-card lifecycle), embedded live scanner, photo/camera device verification, torch and phone input parity.
 - Notification inbox and FCM routing/suppression, owner Smart Marketing, settings pages and every iOS destination; full staff and owner report layouts, charts/export/reconciliation.

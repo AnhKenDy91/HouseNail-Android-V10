@@ -90,6 +90,10 @@ class MainActivity : ComponentActivity() {
     private val dayFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.US)
 
     private var authenticated by mutableStateOf(false)
+    private var loginInFlight = false
+    private var sessionCheckGeneration = 0
+    private var feedbackMessage by mutableStateOf<String?>(null)
+    private var feedbackSession by mutableStateOf<String?>(null)
     private var staffAccount by mutableStateOf(false)
     private var bookingLoadGeneration = 0
     private val tabBookingDetails = mutableMapOf<Int, JSONObject>()
@@ -284,11 +288,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun verifySession() {
+        if(loginInFlight) return
+        val generation=++sessionCheckGeneration
         actionLoading = true
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val role = api.verifyOwnerSession()
                 withContext(Dispatchers.Main) {
+                    if(generation!=sessionCheckGeneration || loginInFlight) return@withContext
                     r93Session = UUID.randomUUID().toString()
                     staffAccount = role == "staff"
                     if (staffAccount) HouseNailTodayWidget.clear(this@MainActivity)
@@ -301,11 +308,12 @@ class MainActivity : ComponentActivity() {
                     reloadDay()
                 }
             } catch (_: ApiClient.AuthException) {
-                withContext(Dispatchers.Main) { openLogin() }
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) { toast(e.message ?: "Không kết nối được máy chủ.") }
+                withContext(Dispatchers.Main) { if(generation==sessionCheckGeneration) openLogin() }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) {
+                withContext(Dispatchers.Main) { if(generation==sessionCheckGeneration) toast(e.message ?: "Không kết nối được máy chủ.") }
             } finally {
-                withContext(Dispatchers.Main) { actionLoading = false }
+                withContext(Dispatchers.Main) { if(generation==sessionCheckGeneration) actionLoading = false }
             }
         }
     }
@@ -502,8 +510,16 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openLogin() {
+        if(loginInFlight) return
+        loginInFlight=true
+        sessionCheckGeneration++
+        actionLoading=false
+        feedbackMessage=null
+        feedbackSession=null
         r93Session = UUID.randomUUID().toString()
         authenticated = false
+        HNNativeSession.invalidate()
+        HNVerifiedCache.clear()
         editorRequestGeneration++
         editorOpen = false
         editorMoving = null
@@ -663,9 +679,10 @@ class MainActivity : ComponentActivity() {
             return
         }
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 4101 && resultCode == Activity.RESULT_OK) {
-            // A WebView result alone does not establish a server-verified role.
-            verifySession()
+        if (requestCode == 4101) {
+            loginInFlight=false
+            // A native sign-in result alone does not establish a server-verified role.
+            if(resultCode == Activity.RESULT_OK) verifySession()
         }
     }
 
@@ -845,7 +862,14 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                if (editorOpen) BookingEditor(p)
+                if (editorOpen && authenticated && deviceUnlocked) BookingEditor(p)
+                val message=feedbackMessage
+                if(message!=null && feedbackSession==r93Session && deviceUnlocked && !loginInFlight) {
+                    AlertDialog(onDismissRequest={feedbackMessage=null},
+                        title={Text("HouseNail",fontWeight=FontWeight.SemiBold)},
+                        text={Text(message,fontSize=15.sp,color=p.ink)},
+                        confirmButton={TextButton(onClick={feedbackMessage=null}){Text("Đóng")}})
+                }
             }
         }
     }
@@ -856,8 +880,13 @@ class MainActivity : ComponentActivity() {
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(18.dp)) {
                 Icon(Icons.Default.CalendarMonth, null, tint = p.accent, modifier = Modifier.size(58.dp))
                 Text("HOUSE NAIL", fontSize = 30.sp, fontFamily = FontFamily.Serif, letterSpacing = 4.sp, color = p.ink)
-                CircularProgressIndicator(color = p.accent)
-                Text("Đang khôi phục đăng nhập…", color = p.secondary)
+                if(actionLoading) {
+                    CircularProgressIndicator(color = p.accent)
+                    Text("Đang khôi phục đăng nhập…", color = p.secondary)
+                } else {
+                    Button(onClick={verifySession()}) { Text("Kiểm tra phiên") }
+                    TextButton(onClick={openLogin()}) { Text("Đăng nhập") }
+                }
             }
         }
     }
@@ -873,7 +902,7 @@ class MainActivity : ComponentActivity() {
             screen == "reports" -> if(reportSelected==null)"Báo cáo tuần · tháng · năm" else reportSelected!!
             screen == "insights" -> if(insightSelected==null)"Khách hàng 360°" else insightSelected!!
             screen == "diagnostics" -> "Chẩn đoán kết nối"
-            screen == "sync" -> "Trung tâm đồng bộ"
+            screen == "sync" -> "Bộ nhớ & đồng bộ"
             screen == "staff-management" -> "Quản lý nhân viên"
             screen == "booking-hub" -> "Quản lý website & lịch"
             screen == "booking-capacity" -> "Sức chứa & đặt lịch nhóm"
@@ -1096,6 +1125,7 @@ class MainActivity : ComponentActivity() {
                 LabelLine(p,"Build",BuildConfig.VERSION_CODE.toString())
                 LabelLine(p,"Đồng bộ",lastSync?:"Chưa có")
                 TextButton(onClick={reloadDay()}){Text("Đồng bộ ngay")}
+                SettingsLink(p,"Bộ nhớ & đồng bộ",Icons.Default.Storage){screen="sync"}
             }}
             item {SettingsGroup(p,"Giao diện"){
                 ThemePreview(p)
@@ -1207,6 +1237,8 @@ class MainActivity : ComponentActivity() {
 
 
     private fun openBookingEditor(moving: JSONObject? = null) {
+        if(!authenticated||!deviceUnlocked||actionLoading) return
+        if(moving!=null && (dayReadError || lastSync==null)){toast("Hãy đồng bộ lịch trước khi đổi giờ.");return}
         editorRequestGeneration++
         editorMoving = moving
         editorDate = moving?.optString("date")?.let { runCatching { LocalDate.parse(it) }.getOrNull() } ?: selectedDay
@@ -3207,30 +3239,85 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun SyncCenter(p: Palette) {
+        var summary by remember(r93Session) { mutableStateOf<LongArray?>(null) }
+        var refresh by remember { mutableIntStateOf(0) }
+        var busy by remember { mutableStateOf(false) }
+        var confirmClear by remember { mutableStateOf(false) }
+        var message by remember { mutableStateOf<String?>(null) }
+        val scope=rememberCoroutineScope()
+        val session=r93Session
+        LaunchedEffect(session,refresh,lastSync) {
+            summary=withContext(Dispatchers.IO){HNVerifiedCache.summary()}
+        }
         LazyColumn(contentPadding=PaddingValues(16.dp),verticalArrangement=Arrangement.spacedBy(16.dp)){
             item {
-                VIPPanel(p) {
-                    SectionTitle(p,"Máy chủ dữ liệu")
-                    LabelLine(p,"Website","housenail.sk")
-                    LabelLine(p,"API","/api/admin")
-                    LabelLine(p,"Phiên đăng nhập",if(authenticated)"Đã xác thực"else"Chưa xác thực")
-                    LabelLine(p,"Lịch đồng bộ",lastSync?:"Chưa đồng bộ")
-                    OutlinedButton(onClick={reloadDay()},modifier=Modifier.fillMaxWidth()){
-                        Icon(Icons.Default.Refresh,null)
-                        Spacer(Modifier.width(7.dp))
-                        Text("Kiểm tra kết nối và làm mới lịch")
+                SettingsGroup(p,"Bộ nhớ trên thiết bị"){
+                    Row(verticalAlignment=Alignment.CenterVertically){
+                        Icon(Icons.Default.VerifiedUser,null,tint=p.accent)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Tự động lưu dữ liệu an toàn",color=p.accent,fontWeight=FontWeight.SemiBold)
                     }
+                    val data=summary
+                    LabelLine(p,"Dung lượng dữ liệu mã hóa",data?.let{android.text.format.Formatter.formatFileSize(this@MainActivity,it[0])}?:"—")
+                    LabelLine(p,"Số bản lưu còn hiệu lực",data?.get(1)?.toString()?:"—")
+                    val at=data?.get(2)?.takeIf{it>0L}
+                    LabelLine(p,"Lưu gần nhất",at?.let{java.time.Instant.ofEpochMilli(it).atZone(zone).format(DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm"))}?:"—")
+                    Text("Bộ nhớ đệm được mã hóa trên thiết bị, phân theo tài khoản. Máy chủ xác nhận phiên bản trước khi tái sử dụng. Giờ trống và mọi thay đổi cần xác nhận trực tuyến.",color=p.secondary,fontSize=12.sp)
                 }
             }
             item {
-                VIPPanel(p) {
-                    SectionTitle(p,"Phạm vi đã xác minh")
-                    Text("Lịch hẹn và thẻ thành viên qua API website.",color=p.ink)
-                    Text("Thông báo đẩy nền và đồng bộ ngoài ứng dụng cần máy chủ và dịch vụ bổ sung.",
-                        color=p.secondary,fontSize=12.sp)
+                SettingsGroup(p,"Đồng bộ"){
+                    LabelLine(p,"Máy chủ","housenail.sk")
+                    LabelLine(p,"Lịch xác nhận gần nhất",lastSync?:"—")
+                    Text(daySyncText(),color=p.secondary,fontSize=12.sp)
+                    Button(onClick={
+                        busy=true;message=null
+                        scope.launch{
+                            try{
+                                withContext(Dispatchers.IO){
+                                    val identity=api.verifiedSessionScope()
+                                    api.call("adminBookingConfig",JSONArray())
+                                    check(api.verifiedSessionScope()==identity)
+                                }
+                                if(authenticated&&r93Session==session){
+                                    reloadDay()
+                                    if(tab==3)loadMembers()
+                                    refresh++
+                                    message="Đã kiểm tra danh mục dịch vụ. Lịch đang được đồng bộ lại."
+                                }
+                            }catch(e:ApiClient.AuthException){openLogin()}
+                            catch(e:kotlinx.coroutines.CancellationException){throw e}
+                            catch(_:Exception){if(r93Session==session)message="Chưa xác minh được dữ liệu. Kiểm tra mạng và thử lại."}
+                            finally{busy=false}
+                        }
+                    },enabled=!busy&&!loading&&authenticated,modifier=Modifier.fillMaxWidth()){
+                        Icon(Icons.Default.Refresh,null);Spacer(Modifier.width(8.dp));Text("Kiểm tra & đồng bộ lịch, dịch vụ")
+                    }
+                    message?.let{Text(it,color=p.secondary,fontSize=12.sp)}
+                }
+            }
+            item {
+                SettingsGroup(p,"Quản lý dung lượng"){
+                    OutlinedButton(onClick={confirmClear=true},enabled=!busy&&summary!=null,modifier=Modifier.fillMaxWidth()){
+                        Icon(Icons.Default.DeleteOutline,null,tint=MaterialTheme.colorScheme.error)
+                        Spacer(Modifier.width(8.dp));Text("Xóa dữ liệu bộ nhớ đệm",color=MaterialTheme.colorScheme.error)
+                    }
+                    Text("Không xóa lịch hẹn, điểm, tài khoản, thẻ hoặc bản ghi giao dịch trên máy chủ.",fontSize=12.sp,color=p.secondary)
                 }
             }
         }
+        if(confirmClear)AlertDialog(onDismissRequest={confirmClear=false},title={Text("Xóa cache đã lưu trên máy?")},
+            text={Text("Ứng dụng sẽ tải lại dữ liệu cần dùng. Dữ liệu máy chủ không bị xóa.")},
+            dismissButton={TextButton(onClick={confirmClear=false}){Text("Hủy")}},
+            confirmButton={TextButton(onClick={
+                confirmClear=false;busy=true
+                scope.launch{
+                    try{
+                        withContext(Dispatchers.IO){HNVerifiedCache.clear()}
+                        if(authenticated&&r93Session==session){refresh++;message="Đã dọn bộ nhớ đệm. Dữ liệu máy chủ không bị xóa."}
+                    }finally{busy=false}
+                }
+            }){Text("Xóa bộ nhớ đệm")}})
     }
 
 
@@ -4250,7 +4337,7 @@ class MainActivity : ComponentActivity() {
                     HorizontalDivider(color=p.border)
                     TextButton(onClick={screen="sync"},modifier=Modifier.fillMaxWidth()){
                         Icon(Icons.Default.Sync,null)
-                        Text("  Trung tâm đồng bộ",modifier=Modifier.weight(1f),color=p.ink)
+                        Text("  Bộ nhớ & đồng bộ",modifier=Modifier.weight(1f),color=p.ink)
                         Icon(Icons.Default.ChevronRight,null,tint=p.secondary)
                     }
                 }
@@ -4630,24 +4717,32 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun logout() {
+        if(!authenticated) return
+        sessionCheckGeneration++
         r93Session = UUID.randomUUID().toString()
+        feedbackMessage=null
+        feedbackSession=null
         authenticated = false
         actionLoading = true
         lifecycleScope.launch(Dispatchers.IO) {
             BookingAlerts.unregisterBeforeLogout(this@MainActivity)
             api.logoutOwnerSession()
-            android.webkit.CookieManager.getInstance().removeAllCookies {
-                android.webkit.CookieManager.getInstance().flush()
-                runOnUiThread {
-                    authenticated = false
-                    actionLoading = false
-                    openLogin()
-                }
+            withContext(Dispatchers.Main) {
+                authenticated = false
+                actionLoading = false
+                openLogin()
             }
         }
     }
 
-    private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+    private fun toast(text: String) {
+        runOnUiThread {
+            if(!isFinishing && !isDestroyed && !loginInFlight) {
+                feedbackSession=r93Session
+                feedbackMessage=text.take(1200)
+            }
+        }
+    }
     private fun bookingCategory(b: JSONObject): String = R93ParityPolicy.category(b.optString("status"),
         if(b.isNull("attendanceOutcome"))null else b.optString("attendanceOutcome"),
         if(b.isNull("serviceStage"))null else b.optString("serviceStage"))

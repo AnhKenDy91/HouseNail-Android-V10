@@ -1,144 +1,161 @@
 package sk.housenail.manager;
 
-import android.webkit.CookieManager;
-
 import org.json.JSONArray;
 import org.json.JSONObject;
-
-import java.io.BufferedReader;
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
+import java.io.*;
+import java.net.*;
 import java.nio.charset.StandardCharsets;
+import java.util.*;
 
 final class ApiClient {
     static final String ORIGIN = "https://housenail.sk";
     static final String API = ORIGIN + "/api/admin";
     static final String AUTH = ORIGIN + "/api/hn-auth";
-    private static final String OWNER_COOKIE = "__Host-HNAdmin";
-    private static final Object COOKIE_LOCK = new Object();
-
     static class AuthException extends Exception {
         AuthException() { super("LOGIN_REQUIRED"); }
     }
-
-    String verifyOwnerSession() throws Exception {
-        return verifiedSessionScope().split("\\n", 2)[0];
+    static class RateLimitException extends Exception {
+        final int seconds;
+        RateLimitException(int seconds) { super("Tạm khóa đăng nhập vì thử quá nhiều lần."); this.seconds = seconds; }
     }
 
-    // Identity is used only in RAM to reject cross-account report responses.
+    String verifyOwnerSession() throws Exception { return verifiedSessionScope().split("\\n", 2)[0]; }
     String verifiedSessionScope() throws Exception {
-        JSONObject response = authAction("session");
-        if (!Boolean.TRUE.equals(response.opt("ok")) || !(response.opt("email") instanceof String) || response.optString("email", "").trim().isEmpty()) {
-            throw new Exception("Máy chủ chưa xác nhận phiên đăng nhập. Sẽ tự thử lại.");
+        HNNativeSession.Ticket ticket = HNNativeSession.current();
+        JSONObject response = authAction("session", new JSONObject(), ticket);
+        Object email = response.opt("email"), role = response.opt("role");
+        if (!(email instanceof String) || ((String)email).trim().isEmpty() ||
+            !("owner".equals(role) || "staff".equals(role))) {
+            throw new Exception("Máy chủ chưa xác nhận tài khoản và quyền truy cập.");
         }
-        String role = response.optString("role", "");
-        if (!("owner".equals(role) || "staff".equals(role))) {
-            throw new Exception("Vai trò HouseNail không hợp lệ.");
-        }
-        return role + "\n" + response.getString("email").trim().toLowerCase(java.util.Locale.ROOT);
+        String scope = role + "\n" + ((String)email).trim().toLowerCase(Locale.ROOT);
+        HNNativeSession.verify(ticket, scope);
+        return scope;
+    }
+
+    void login(String email, String password, long generation) throws Exception {
+        String normalized = email.trim().toLowerCase(Locale.ROOT);
+        if (!normalized.contains("@") || password.isEmpty()) throw new IllegalArgumentException("Vui lòng nhập email và mật khẩu.");
+        String proof = makePasswordProof(normalized, password);
+        HttpURLConnection conn = open(AUTH);
+        try {
+            write(conn, new JSONObject().put("action","login").put("email",normalized).put("password",proof));
+            int code = conn.getResponseCode();
+            if (code == 429) {
+                int seconds = 0;
+                try { seconds = new JSONObject(readAll(conn.getErrorStream())).optInt("retryAfterSeconds",0); } catch (Exception ignored) {}
+                if (seconds < 1 || seconds > 900) {
+                    try { seconds = Integer.parseInt(conn.getHeaderField("Retry-After")); } catch (Exception ignored) { seconds = 0; }
+                }
+                throw new RateLimitException(seconds >= 1 && seconds <= 900 ? seconds : 0);
+            }
+            if (code == 401) throw new Exception("Email hoặc mật khẩu không đúng.");
+            if (code == 403) throw new Exception("Máy chủ từ chối yêu cầu đăng nhập.");
+            if (code != 200) throw new Exception("Không thể đăng nhập HouseNail (HTTP " + code + ").");
+            requireJson(conn);
+            JSONObject response = new JSONObject(readAll(conn.getInputStream()));
+            if (!Boolean.TRUE.equals(response.opt("ok"))) throw new Exception("Thông tin đăng nhập không hợp lệ.");
+            String token = responseToken(conn);
+            if (!HNNativeSession.valid(token)) throw new Exception("Máy chủ chưa cấp phiên đăng nhập native hợp lệ.");
+            HNNativeSession.finishLogin(generation, token);
+            String scope = verifiedSessionScope();
+            if (!HNNativeSession.generationMatches(generation) || !scope.endsWith("\n" + normalized)) throw new Exception("Máy chủ trả tài khoản không đúng hoặc phiên đã thay đổi.");
+        } finally { conn.disconnect(); }
     }
 
     boolean logoutOwnerSession() {
+        HNNativeSession.Ticket ticket = HNNativeSession.detachForLogout();
+        HNVerifiedCache.clear();
+        if (ticket == null) return false;
+        HttpURLConnection conn = null;
         try {
-            JSONObject response = authAction("logout");
-            return Boolean.TRUE.equals(response.opt("ok"));
-        } catch (Exception ignored) {
-            return false;
-        }
+            conn = open(AUTH);
+            conn.setRequestProperty("Cookie",ticket.cookie);
+            write(conn,new JSONObject().put("action","logout"));
+            if (conn.getResponseCode() != 200) return false;
+            requireJson(conn);
+            return Boolean.TRUE.equals(new JSONObject(readAll(conn.getInputStream())).opt("ok"));
+        } catch (Exception ignored) { return false; }
+        finally { if(conn!=null) conn.disconnect(); }
     }
 
-    JSONObject call(String action, JSONArray args) throws Exception {
+    JSONObject call(String action, JSONArray args) throws Exception { return callInternal(action,args,true); }
+
+    private JSONObject callInternal(String action, JSONArray args, boolean allowCache) throws Exception {
+        HNNativeSession.Ticket ticket = HNNativeSession.current();
+        JSONArray actual = args == null ? new JSONArray() : args;
+        HNVerifiedCache.Ticket cache = allowCache ? HNVerifiedCache.begin(ticket,action,actual) : null;
         HttpURLConnection conn = open(API);
-        conn.setRequestMethod("POST");
-        conn.setDoOutput(true);
-        String requestCookie = applyOwnerCookie(conn);
-
-        JSONObject payload = new JSONObject();
-        payload.put("action", action);
-        payload.put("args", args == null ? new JSONArray() : args);
-        write(conn, payload);
-
-        int code = conn.getResponseCode();
-        try { ensureCurrentCookie(requestCookie); }
-        catch (Exception stale) { conn.disconnect(); throw stale; }
-        if (code == 403) {
-            conn.disconnect();
-            throw new Exception("Tài khoản không có quyền thực hiện yêu cầu này.");
-        }
-        if (isAuthCode(code)) {
-            conn.disconnect();
-            throw new AuthException();
-        }
-
-        String contentType = conn.getHeaderField("Content-Type");
-        if (contentType == null || !contentType.toLowerCase().contains("application/json")) {
-            conn.disconnect();
-            throw new Exception("API " + action + ": máy chủ trả dữ liệu không phải JSON (HTTP " + code + ").");
-        }
-
-        String text;
+        boolean retryFull = false;
         try {
-            InputStream is = code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream();
-            text = readAll(is);
-            ensureCurrentCookie(requestCookie);
-            JSONObject checked = new JSONObject(text);
-            if (code >= 200 && code < 300 && Boolean.TRUE.equals(checked.opt("ok")) && checked.has("result")) {
-                storeRenewedCookie(conn, requestCookie);
+            conn.setRequestProperty("Cookie", ticket.cookie);
+            JSONObject payload = new JSONObject().put("action",action).put("args",actual);
+            if (cache != null) payload.put("readCache", new JSONObject().put("version",1)
+                .put("known",cache.version == null ? JSONObject.NULL : cache.version));
+            write(conn,payload);
+            int code=conn.getResponseCode();
+            ensureCurrent(ticket,code);
+            if (code==403) throw new Exception("Tài khoản không có quyền thực hiện yêu cầu này.");
+            if (isAuthCode(code)) throw new AuthException();
+            requireJson(conn);
+            String body=readAll(code>=200 && code<300 ? conn.getInputStream() : conn.getErrorStream());
+            ensureCurrent(ticket,code);
+            JSONObject envelope=new JSONObject(body);
+            if (code<200||code>=300||!Boolean.TRUE.equals(envelope.opt("ok"))) {
+                String reason=envelope.optString("error","Máy chủ từ chối yêu cầu.");
+                throw new Exception(reason);
             }
-        } finally { conn.disconnect(); }
-
-        JSONObject envelope = new JSONObject(text);
-        if (code < 200 || code >= 300 || !Boolean.TRUE.equals(envelope.opt("ok"))) {
-            String reason = envelope.optString("error", "Máy chủ từ chối yêu cầu.");
-            String codeText = envelope.optString("code", "");
-            throw new Exception("API " + action + " (HTTP " + code + "): " + reason + (codeText.isEmpty() ? "" : " [" + codeText + "]"));
-        }
-        if (!envelope.has("result")) throw new Exception("Máy chủ không trả result.");
-
-        Object result = envelope.get("result");
-        if (result instanceof JSONObject) return (JSONObject) result;
-
-        JSONObject wrapper = new JSONObject();
-        wrapper.put("_value", result);
-        return wrapper;
+            if (cache != null && code == 200) {
+                try {
+                    envelope=HNVerifiedCache.resolve(cache,envelope,conn.getHeaderField("X-HN-Read-Version"),
+                        conn.getHeaderField("X-HN-Read-Unchanged"));
+                } catch (HNVerifiedCache.InvalidCache e) {
+                    HNVerifiedCache.discard(cache); retryFull=true;
+                }
+            }
+            if (!retryFull) {
+                if (!envelope.has("result")) throw new Exception("Máy chủ không trả dữ liệu.");
+                renew(conn,ticket);
+                ensureCurrent(ticket,code);
+                Object result=envelope.get("result");
+                return result instanceof JSONObject ? (JSONObject)result : new JSONObject().put("_value",result);
+            }
+        } finally { conn.disconnect(); if(cache!=null) HNVerifiedCache.end(cache); }
+        // Only exact allowlisted reads can enter the full-read fallback.
+        if (retryFull) { ensureCurrent(ticket,200); return callInternal(action,actual,false); }
+        throw new Exception("Không đọc được phản hồi máy chủ.");
     }
-
     JSONArray callArray(String action, JSONArray args) throws Exception {
-        JSONObject result = call(action, args);
-        Object value = result.opt("_value");
-        if (value instanceof JSONArray) return (JSONArray) value;
+        JSONObject result=call(action,args);
+        Object value=result.opt("_value");
+        if(value instanceof JSONArray) return (JSONArray)value;
         throw new Exception("Dữ liệu API không phải danh sách.");
     }
 
     JSONObject staffAuthAction(String action, JSONObject fields) throws Exception {
-        if (!java.util.Arrays.asList("staffList", "staffAudit", "staffActivity", "staffCreate", "staffSetDisabled", "staffResetPassword").contains(action))
+        if (!Arrays.asList("staffList","staffAudit","staffActivity","staffCreate","staffSetDisabled","staffResetPassword").contains(action))
             throw new IllegalArgumentException("Unsupported staff action");
-        HttpURLConnection conn = open(AUTH);
-        try {
-            conn.setRequestMethod("POST");
-            conn.setDoOutput(true);
-            String requestCookie = applyOwnerCookie(conn);
-            JSONObject payload = fields == null ? new JSONObject() : new JSONObject(fields.toString());
-            payload.put("action", action);
-            write(conn, payload);
-            int code = conn.getResponseCode();
-            ensureCurrentCookie(requestCookie);
-            if (code == 403) throw new Exception("Chỉ chủ tiệm được quản lý nhân viên.");
-            if (isAuthCode(code)) throw new AuthException();
-            String type = conn.getHeaderField("Content-Type");
-            if (type == null || !type.toLowerCase(java.util.Locale.ROOT).contains("application/json"))
-                throw new Exception("Máy chủ trả dữ liệu không hợp lệ.");
-            JSONObject reply = new JSONObject(readAll(code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream()));
-            if (code < 200 || code >= 300 || !Boolean.TRUE.equals(reply.opt("ok")))
-                throw new Exception(reply.optString("error", "Máy chủ từ chối yêu cầu."));
-            storeRenewedCookie(conn, requestCookie);
-            return reply;
-        } finally { conn.disconnect(); }
+        return authAction(action,fields==null?new JSONObject():new JSONObject(fields.toString()),HNNativeSession.current());
     }
 
+    private JSONObject authAction(String action,JSONObject payload,HNNativeSession.Ticket ticket) throws Exception {
+        HttpURLConnection conn=open(AUTH);
+        try {
+            conn.setRequestProperty("Cookie",ticket.cookie);
+            payload.put("action",action); write(conn,payload);
+            int code=conn.getResponseCode();
+            ensureCurrent(ticket,code);
+            if(code==403)throw new Exception("Tài khoản không có quyền thực hiện yêu cầu này.");
+            if(isAuthCode(code))throw new AuthException();
+            requireJson(conn);
+            JSONObject response=new JSONObject(readAll(code>=200&&code<300?conn.getInputStream():conn.getErrorStream()));
+            ensureCurrent(ticket,code);
+            if(code!=200||!Boolean.TRUE.equals(response.opt("ok"))) throw new Exception(response.optString("error","Chưa xác nhận được phiên HouseNail."));
+            renew(conn,ticket);
+            ensureCurrent(ticket,code);
+            return response;
+        } finally {conn.disconnect();}
+    }
     static String makePasswordProof(String email, String password) throws Exception {
         String normalized = email.trim().toLowerCase(java.util.Locale.ROOT);
         if (password.isEmpty()) throw new IllegalArgumentException("Mật khẩu trống.");
@@ -154,114 +171,59 @@ final class ApiClient {
         }
     }
 
-    private JSONObject authAction(String action) throws Exception {
-        HttpURLConnection conn = open(AUTH);
-        conn.setRequestMethod("POST");
-        conn.setDoOutput(true);
-        String requestCookie = applyOwnerCookie(conn);
 
-        JSONObject payload = new JSONObject();
-        payload.put("action", action);
-        write(conn, payload);
-
-        int code = conn.getResponseCode();
-        try { ensureCurrentCookie(requestCookie); }
-        catch (Exception stale) { conn.disconnect(); throw stale; }
-        if (code == 403) {
-            conn.disconnect();
-            throw new Exception("Tài khoản không có quyền thực hiện yêu cầu này.");
-        }
-        if (isAuthCode(code)) {
-            conn.disconnect();
-            throw new AuthException();
-        }
-
-        String contentType = conn.getHeaderField("Content-Type");
-        if (contentType == null || !contentType.toLowerCase().contains("application/json")) {
-            conn.disconnect();
-            throw new Exception("Máy chủ chưa phản hồi xác thực HouseNail.");
-        }
-
-        try {
-            InputStream is = code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream();
-            String text = readAll(is);
-            ensureCurrentCookie(requestCookie);
-            JSONObject reply = new JSONObject(text);
-            if (code != 200 || !Boolean.TRUE.equals(reply.opt("ok"))) {
-                throw new Exception("Chưa xác nhận được phiên HouseNail (HTTP " + code + ").");
-            }
-            storeRenewedCookie(conn, requestCookie);
-            return reply;
-        } finally { conn.disconnect(); }
+    private static void ensureCurrent(HNNativeSession.Ticket ticket,int code) throws Exception {
+        if(!HNNativeSession.isCurrent(ticket) || (isAuthCode(code)&&!HNNativeSession.isCurrentCookie(ticket)))
+            throw new Exception("Phiên đăng nhập đã thay đổi. Hãy tải lại dữ liệu.");
     }
-
-    private HttpURLConnection open(String url) throws Exception {
-        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
-        conn.setInstanceFollowRedirects(false);
-        conn.setConnectTimeout(25000);
-        conn.setReadTimeout(35000);
-        conn.setRequestProperty("Content-Type", "application/json");
-        conn.setRequestProperty("Accept", "application/json");
-        conn.setRequestProperty("Origin", ORIGIN);
-        conn.setUseCaches(false);
-        return conn;
+    private static void renew(HttpURLConnection conn,HNNativeSession.Ticket ticket) throws Exception {
+        String token=responseToken(conn);
+        if(token!=null) HNNativeSession.renew(ticket,token);
     }
-
-    private static String currentOwnerCookie() {
-        String all = CookieManager.getInstance().getCookie(ORIGIN);
-        if (all != null) {
-            for (String part : all.split(";")) {
-                String item = part.trim();
-                if (item.startsWith(OWNER_COOKIE + "=") && item.length() > OWNER_COOKIE.length() + 1) return item;
+    private static String responseToken(HttpURLConnection conn) {
+        for(Map.Entry<String,List<String>> h:conn.getHeaderFields().entrySet()) {
+            if(h.getKey()==null||!h.getKey().equalsIgnoreCase("Set-Cookie")||h.getValue()==null)continue;
+            for(String raw:h.getValue()){
+                if(raw==null)continue;
+                String[] parts=raw.split(";");
+                if(!parts[0].trim().startsWith("__Host-HNAdmin="))continue;
+                String value=parts[0].trim().substring("__Host-HNAdmin=".length());
+                boolean secure=false,path=false,wrongDomain=false,expired=false;
+                for(int i=1;i<parts.length;i++){
+                    String attr=parts[i].trim();String lower=attr.toLowerCase(Locale.ROOT);
+                    if(lower.equals("secure"))secure=true;
+                    if(lower.equals("path=/"))path=true;
+                    if(lower.startsWith("domain="))wrongDomain=true;
+                    if(lower.startsWith("max-age="))try{expired=Long.parseLong(lower.substring(8))<=0;}catch(Exception e){expired=true;}
+                }
+                if(secure&&path&&!wrongDomain&&!expired&&HNNativeSession.valid(value))return value;
             }
         }
         return null;
     }
-
-    private String applyOwnerCookie(HttpURLConnection conn) throws Exception {
-        String owner = currentOwnerCookie();
-        if (owner == null) throw new AuthException();
-        conn.setRequestProperty("Cookie", owner);
-        return owner;
+    private static HttpURLConnection open(String url)throws Exception{
+        HttpURLConnection conn=(HttpURLConnection)new URL(url).openConnection();
+        conn.setInstanceFollowRedirects(false);conn.setConnectTimeout(25000);conn.setReadTimeout(35000);
+        conn.setRequestMethod("POST");conn.setDoOutput(true);conn.setUseCaches(false);
+        conn.setRequestProperty("Content-Type","application/json");conn.setRequestProperty("Accept","application/json");
+        conn.setRequestProperty("Origin",ORIGIN);conn.setRequestProperty("X-HN-Client","android");
+        return conn;
     }
-
-    private static void ensureCurrentCookie(String requestCookie) throws Exception {
-        // A stale request must not log out or return data into another account's session.
-        // Do not classify a stale response as AuthException.
-        if (!java.util.Objects.equals(requestCookie, currentOwnerCookie()))
-            throw new Exception("Phiên đăng nhập đã thay đổi. Hãy tải lại dữ liệu.");
+    private static void requireJson(HttpURLConnection conn)throws Exception {
+        String type=conn.getHeaderField("Content-Type");
+        if(type==null||!type.toLowerCase(Locale.ROOT).contains("application/json"))throw new Exception("Máy chủ không trả dữ liệu JSON.");
     }
-
-    private void storeRenewedCookie(HttpURLConnection conn, String requestCookie) throws Exception {
-        synchronized (COOKIE_LOCK) {
-            ensureCurrentCookie(requestCookie);
-            String setCookie = conn.getHeaderField("Set-Cookie");
-            if (setCookie != null && setCookie.startsWith(OWNER_COOKIE + "=")) {
-                CookieManager.getInstance().setCookie(ORIGIN, setCookie);
-                CookieManager.getInstance().flush();
-            }
+    private static boolean isAuthCode(int code){return code==301||code==302||code==303||code==307||code==308||code==401;}
+    private static void write(HttpURLConnection conn,JSONObject payload)throws Exception{
+        byte[] data=payload.toString().getBytes(StandardCharsets.UTF_8);
+        try(OutputStream out=conn.getOutputStream()){out.write(data);}
+    }
+    private static String readAll(InputStream input)throws Exception{
+        if(input==null)return "";
+        try(InputStream in=input;ByteArrayOutputStream out=new ByteArrayOutputStream()){
+            byte[] buffer=new byte[16384];int count,total=0;
+            while((count=in.read(buffer))!=-1){total+=count;if(total>16*1024*1024)throw new IOException("Phản hồi quá lớn.");out.write(buffer,0,count);}
+            return new String(out.toByteArray(),StandardCharsets.UTF_8);
         }
-    }
-
-    private static boolean isAuthCode(int code) {
-        return code == 301 || code == 302 || code == 303 || code == 307 ||
-               code == 308 || code == 401;
-    }
-
-    private static void write(HttpURLConnection conn, JSONObject payload) throws Exception {
-        byte[] body = payload.toString().getBytes(StandardCharsets.UTF_8);
-        try (OutputStream os = conn.getOutputStream()) {
-            os.write(body);
-        }
-    }
-
-    private static String readAll(InputStream is) throws Exception {
-        if (is == null) return "";
-        StringBuilder out = new StringBuilder();
-        try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = br.readLine()) != null) out.append(line);
-        }
-        return out.toString();
     }
 }

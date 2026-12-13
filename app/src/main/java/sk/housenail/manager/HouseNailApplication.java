@@ -1,0 +1,9 @@
+package sk.housenail.manager;
+
+public final class HouseNailApplication extends android.app.Application {
+    @Override public void onCreate() {
+        super.onCreate();
+        HNNativeSession.initialize(this);
+        HNVerifiedCache.initialize(this);
+    }
+}
