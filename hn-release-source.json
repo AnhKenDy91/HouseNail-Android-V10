@@ -24,5 +24,10 @@
     "app/src/main/java/sk/housenail/manager/R93LocalStore.java",
     "app/src/main/java/sk/housenail/manager/HNVerifiedCache.java"
   ],
-  "releaseStatus": "QA only; manual Codemagic build and cross-platform QA required"
+  "releaseStatus": "QA only; R107 dashboard/theme/staff report parity increment; manual native compile and cross-platform device QA required",
+  "parityReference": {
+    "repository": "AnhKenDy1991/HouseNailManager-V3",
+    "commit": "60350246e94e1cbf6723ffad9668432350e96bde",
+    "version": "21.10.153"
+  }
 }

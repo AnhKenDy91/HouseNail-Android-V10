@@ -15,6 +15,15 @@ import java.util.Locale
 internal object R93ParityPolicy {
     val salonZone: ZoneId = ZoneId.of("Europe/Bratislava")
     val periods = listOf("Ngày", "Tuần", "Tháng", "Năm")
+    // Same device-local theme choices and dashboard labels as iOS V14.
+    val managerThemes = listOf("mint" to "Mint Atelier", "emerald" to "Luxury Emerald", "pearl" to "Pearl Ivory", "obsidian" to "Royal Obsidian")
+    fun managerTheme(value: String?): String = value?.takeIf { key -> managerThemes.any { it.first == key } } ?: "mint"
+    fun staffReportStart(selected: LocalDate?, today: LocalDate): LocalDate = selected ?: today
+    fun dashboardStateLabel(category: String): String = when(category) {
+        "Đang chờ" -> "Đã đặt"
+        "Đang làm" -> "Đang phục vụ"
+        else -> category
+    }
     data class Range(val from: LocalDate, val to: LocalDate) {
         init { require(!to.isBefore(from) && ChronoUnit.DAYS.between(from, to) <= 365) }
         fun contains(date: String): Boolean = runCatching { LocalDate.parse(date) in from..to }.getOrDefault(false)

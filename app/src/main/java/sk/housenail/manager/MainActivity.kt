@@ -187,6 +187,8 @@ class MainActivity : ComponentActivity() {
     }
     private var reportPeriod by mutableStateOf("Tháng")
     private var reportAnchor by mutableStateOf(LocalDate.now(zone))
+    private var staffReportInitialAnchor by mutableStateOf<LocalDate?>(null)
+    private var staffReportOpenRevision by mutableIntStateOf(0)
     private var reportCustom by mutableStateOf<Pair<LocalDate, LocalDate>?>(null)
     private var reportTab by mutableStateOf("Tổng quan")
     private data class PendingReportExport(val csv:String,val range:R93ParityPolicy.Range,val version:String,val ticket:HNNativeSession.Ticket,val session:String)
@@ -254,7 +256,7 @@ class MainActivity : ComponentActivity() {
         val themePrefs = getSharedPreferences("housenail_v10", MODE_PRIVATE)
         val oldTheme = themePrefs.getString("theme", "mint")
         themeName = if (!themePrefs.getBoolean("iosPaletteMigrated", false) && oldTheme == "pearl") "mint"
-            else oldTheme?.takeIf { it in setOf("mint", "pearl", "obsidian") } ?: "mint"
+            else R93ParityPolicy.managerTheme(oldTheme)
         themePrefs.edit().putString("theme", themeName).putBoolean("iosPaletteMigrated", true).apply()
         lockEnabled = getSharedPreferences("housenail_v10", MODE_PRIVATE).getBoolean("deviceLock", false)
         deviceUnlocked = !lockEnabled
@@ -699,6 +701,8 @@ class MainActivity : ComponentActivity() {
         reportCustom = null
         reportPeriod = "Tháng"
         reportAnchor = LocalDate.now(zone)
+        staffReportInitialAnchor = null
+        staffReportOpenRevision = 0
         reportTab = "Tổng quan"
         reportRows = emptyList()
         insightRows = emptyList()
@@ -1067,6 +1071,7 @@ class MainActivity : ComponentActivity() {
                                 tab == 3 -> tabState.SaveableStateProvider(3) { Customers(p) }
                                 else -> tabState.SaveableStateProvider(4) {
                                     if (staffAccount) R93StaffWorkReport(api, p, lifecycle, r93Session,
+                                        staffReportInitialAnchor, staffReportOpenRevision,
                                         { screen = "staff-directory" }, ::openLogin) { id, day ->
                                         if(authenticated&&staffAccount&&deviceUnlocked&&!actionLoading&&id.isNotBlank()){
                                             selectedBooking=null;selectedMember=null;tabBookingDetails.remove(1)
@@ -1157,7 +1162,7 @@ class MainActivity : ComponentActivity() {
             tab == 3 -> "Khách hàng"
             else -> if (staffAccount) "Báo cáo công việc" else "Cài đặt"
         }
-        val online by produceState(initialValue = false) {
+        val online by produceState<Boolean?>(initialValue = null) {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
             while (true) {
                 val caps = cm.getNetworkCapabilities(cm.activeNetwork)
@@ -1168,7 +1173,7 @@ class MainActivity : ComponentActivity() {
         val detail = selectedBooking != null || selectedMember != null || screen != "main"
         Column(Modifier.fillMaxWidth().background(p.paper).statusBarsPadding()) {
             Row(Modifier.fillMaxWidth().padding(start = 17.dp, end = 17.dp, top = 9.dp, bottom = 11.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                 Box(Modifier.size(46.dp).clip(RoundedCornerShape(15.dp)).background(p.accent)
                     .clickable {
                         if (!detail) {
@@ -1189,22 +1194,22 @@ class MainActivity : ComponentActivity() {
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(if (staffAccount) "HOUSE NAIL · NHÂN VIÊN" else "HOUSE NAIL · MANAGER",
-                        fontSize = 10.sp, letterSpacing = 1.8.sp, color = p.accent, fontWeight = FontWeight.Bold, maxLines = 1)
+                        fontSize = 10.sp, letterSpacing = 1.5.sp, color = p.accent, fontWeight = FontWeight.Bold, maxLines = 1)
                     Text(title, fontSize = 22.sp, fontWeight = FontWeight.SemiBold,
                         color = p.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Row(Modifier.clip(CircleShape).background(p.accent.copy(alpha = .10f))
+                    .clickable { if (tab == 3) loadMembers() else reloadDay() }
+                    .padding(horizontal = 9.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Box(Modifier.size(7.dp).clip(CircleShape).background(when(online){true->Color(0xFF34A853);false->Color(0xFFF59E0B);null->Color.Gray}))
+                    Text(when(online){true->"Có mạng";false->"Mất mạng";null->"Kiểm tra"}, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
                 }
                 R97InboxButton(api,p,r93Session,lifecycle){
                     if(authenticated&&deviceUnlocked&&!editorOpen){
                         selectedBooking=null;selectedMember=null;reportSelected=null;insightSelected=null
                         smartPaper=null;smartProof=null;printedCodeToBind=null;printedDigitalScan=null;screen="inbox"
                     }
-                }
-                Row(Modifier.clip(CircleShape).background(p.accent.copy(alpha = .10f))
-                    .clickable { if (tab == 3) loadMembers() else reloadDay() }
-                    .padding(horizontal = 11.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Box(Modifier.size(7.dp).clip(CircleShape).background(if (online) Color(0xFF34A853) else Color(0xFFF59E0B)))
-                    Text(if (online) "Online" else "Offline", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
                 }
             }
             HorizontalDivider(color = p.accent.copy(alpha = .12f))
@@ -1226,10 +1231,10 @@ class MainActivity : ComponentActivity() {
                 labels.forEachIndexed { i, label ->
                     val active = tab == i
                     Column(
-                        Modifier.weight(1f).height(59.dp)
+                        Modifier.weight(1f).heightIn(min=49.dp)
                             .clip(RoundedCornerShape(15.dp))
-                            .background(if (active) p.accent.copy(alpha = .13f) else p.surface)
-                            .border(1.dp, p.accent.copy(alpha = if (active) .30f else .08f), RoundedCornerShape(15.dp)).clickable {
+                            .background(if (active) p.accent.copy(alpha = .12f) else p.surface)
+                            .border(1.dp, p.accent.copy(alpha = if (active) .12f else 0f), RoundedCornerShape(15.dp)).clickable {
                             if (tab != i) {
                                 selectedBooking.let { if (it == null) tabBookingDetails.remove(tab) else tabBookingDetails[tab] = it }
                                 selectedMember.let { if (it == null) tabMemberDetails.remove(tab) else tabMemberDetails[tab] = it }
@@ -1323,19 +1328,25 @@ class MainActivity : ComponentActivity() {
                     ActionTile(p,"Tạo lịch",Icons.Default.EventAvailable,false,Modifier.weight(1f)){openBookingEditor()}
                     ActionTile(p,"Giờ trống",Icons.Default.Schedule,false,Modifier.weight(1f)){screen="availability";tab=1}
                     ActionTile(p,"Báo cáo",Icons.Default.BarChart,false,Modifier.weight(1f)){
-                        if(staffAccount){screen="main";tab=4}else{reportPeriod="Tháng";reportAnchor=selectedDay;reportCustom=null;reportSelected=null;screen="reports"}
+                        if(staffAccount){staffReportInitialAnchor=selectedDay;staffReportOpenRevision++;screen="main";tab=4}else{reportPeriod="Tháng";reportAnchor=selectedDay;reportCustom=null;reportSelected=null;screen="reports"}
                     }
                 }
             }
-            if(lastSync!=null&&!dayLoading&&!dayReadError&&(overdue+soon+arrived+review>0)) item {
-                SectionTitle(p,"Cần xử lý")
+            if(lastSync!=null&&(overdue+soon+arrived+review>0)) item {
+                SectionTitle(p,"Cần xử lý",if(dayReadError||!dayFresh)"Dữ liệu lần xác nhận trước" else "")
                 VIPPanel(p){
                     listOf(Triple("$overdue lịch quá giờ","Quá giờ",overdue),Triple("$soon khách sắp đến","Sắp đến",soon),
                         Triple("$arrived lịch khách đã đến","Đã đến",arrived),Triple("$review lịch cần kiểm tra","Cần kiểm tra",review)).filter{it.third>0}.forEach{(title,filter,_)->
-                        Row(Modifier.fillMaxWidth().clickable{openFilter(filter)}.padding(vertical=9.dp),verticalAlignment=Alignment.CenterVertically){
-                            Icon(Icons.Default.Schedule,null,tint=p.accent,modifier=Modifier.size(20.dp))
-                            Spacer(Modifier.width(10.dp))
-                            Text(title,fontWeight=FontWeight.SemiBold,color=p.ink,modifier=Modifier.weight(1f))
+                        val warning=filter=="Quá giờ"||filter=="Cần kiểm tra"
+                        val tint=if(warning)Color(0xFFD98C28) else p.accent
+                        val symbol=when(filter){"Quá giờ"->Icons.Default.Schedule;"Sắp đến"->Icons.Default.Groups;"Đã đến"->Icons.Default.CheckCircle;else->Icons.Default.Warning}
+                        val subtitle=when(filter){"Quá giờ"->"Xem đúng lịch đã quá giờ";"Sắp đến"->"Trong 30 phút tới";"Đã đến"->"Chờ phục vụ";else->"Xác minh trạng thái"}
+                        Row(Modifier.fillMaxWidth().clickable{openFilter(filter)}.padding(vertical=9.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){
+                            Box(Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(tint.copy(alpha=.12f)),contentAlignment=Alignment.Center){Icon(symbol,null,tint=tint,modifier=Modifier.size(20.dp))}
+                            Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(3.dp)){
+                                Text(title,fontWeight=FontWeight.SemiBold,color=p.ink,fontSize=14.sp)
+                                Text(subtitle,fontSize=12.sp,color=p.secondary)
+                            }
                             Icon(Icons.Default.ChevronRight,null,tint=p.secondary)
                         }
                     }
@@ -1347,9 +1358,22 @@ class MainActivity : ComponentActivity() {
                     TextButton(onClick={openFilter("Lịch còn lại")}){Text("Xem tất cả",fontSize=12.sp)}
                 }
                 VIPPanel(p){
-                    if(lastSync==null) EmptyBlock(p,"Chưa xác minh được lịch",daySyncText())
+                    if(dayLoading&&bookings.isEmpty()) {
+                        Row(Modifier.fillMaxWidth().padding(19.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(9.dp)){
+                            CircularProgressIndicator(Modifier.size(18.dp),strokeWidth=2.dp,color=p.accent)
+                            Text("Đang tải lịch hẹn…",color=p.secondary,fontSize=13.sp)
+                        }
+                    } else if(lastSync==null||(dayReadError&&remaining.isEmpty())) EmptyBlock(p,"Chưa xác minh được lịch",daySyncText())
                     else if(remaining.isEmpty()) EmptyBlock(p,"Không còn lịch cần phục vụ","Bạn có thể chọn ngày khác hoặc thêm lịch.")
-                    else remaining.take(4).forEachIndexed{i,b->UpcomingRow(p,b);if(i<minOf(4,remaining.size)-1)HorizontalDivider(color=p.border)}
+                    else remaining.take(4).forEachIndexed{i,b->
+                        UpcomingRow(p,b)
+                        Row(Modifier.fillMaxWidth().padding(horizontal=10.dp).padding(bottom=8.dp),horizontalArrangement=Arrangement.End){
+                            OutlinedButton(onClick={openVerifiedBooking(b)},enabled=!loading&&currentBooking(b)){
+                                Icon(Icons.Default.CheckCircle,null,modifier=Modifier.size(16.dp));Spacer(Modifier.width(5.dp));Text("Xử lý lịch",fontSize=12.sp)
+                            }
+                        }
+                        if(i<minOf(4,remaining.size)-1)HorizontalDivider(Modifier.padding(start=80.dp),color=p.border)
+                    }
                 }
             }
             if(!staffAccount&&authenticated&&!editorOpen) item {
@@ -1375,8 +1399,8 @@ class MainActivity : ComponentActivity() {
             }}
             item {SettingsGroup(p,"Giao diện"){
                 ThemePreview(p)
-                Row(horizontalArrangement=Arrangement.spacedBy(5.dp)){
-                    listOf("mint","pearl","obsidian").forEach{v->FilterChip(selected=themeName==v,onClick={setTheme(v)},label={Text(when(v){"mint"->"Mint";"pearl"->"Pearl";else->"Obsidian"},fontSize=11.sp)})}
+                Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(5.dp)){
+                    R93ParityPolicy.managerThemes.forEach{(value,label)->FilterChip(selected=themeName==value,onClick={setTheme(value)},label={Text(label,fontSize=11.sp)})}
                 }
             }}
             item {SettingsGroup(p,"Bảo mật & tài khoản"){
@@ -4767,11 +4791,9 @@ class MainActivity : ComponentActivity() {
             item {
                 SettingsGroup(p, "Giao diện") {
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(selected = themeName == "mint", onClick = { setTheme("mint") }, label = { Text("Mint Atelier") })
-                        FilterChip(selected = themeName == "pearl", onClick = { setTheme("pearl") },
-                            label = { Text("Pearl Ivory") })
-                        FilterChip(selected = themeName == "obsidian", onClick = { setTheme("obsidian") },
-                            label = { Text("Royal Obsidian") })
+                        R93ParityPolicy.managerThemes.forEach { (value,label) ->
+                            FilterChip(selected = themeName == value, onClick = { setTheme(value) }, label = { Text(label) })
+                        }
                     }
                     ThemePreview(p)
                     SettingsLink(p, "Chủ đề website", Icons.Default.Language) { screen = "owner-tools:theme" }
@@ -4974,18 +4996,20 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun UpcomingRow(p: Palette, b: JSONObject) {
-        Row(Modifier.fillMaxWidth().clickable { openVerifiedBooking(b) }.padding(vertical = 13.dp), horizontalArrangement = Arrangement.spacedBy(13.dp), verticalAlignment = Alignment.Top) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(55.dp)) {
-                Text(b.optString("time"), fontWeight = FontWeight.SemiBold, color = p.accent)
-                Spacer(Modifier.height(6.dp))
-                Box(Modifier.size(7.dp).clip(CircleShape).background(p.champagne))
+        Row(Modifier.fillMaxWidth().clickable { openVerifiedBooking(b) }.padding(horizontal=10.dp,vertical=7.dp), horizontalArrangement=Arrangement.spacedBy(12.dp),verticalAlignment=Alignment.CenterVertically) {
+            Column(Modifier.width(60.dp).heightIn(min=49.dp).clip(RoundedCornerShape(14.dp)).background(p.accent.copy(alpha=.084f)).padding(vertical=4.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(3.dp,Alignment.CenterVertically)) {
+                Text(b.optString("time"),fontSize=18.sp,fontWeight=FontWeight.SemiBold,color=p.ink)
+                Text(b.optString("endTime"),fontSize=13.sp,fontWeight=FontWeight.Medium,color=p.ink)
             }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(displayName(b), fontWeight = FontWeight.SemiBold, color = p.ink)
-                Text(b.optString("service"), fontSize = 12.sp, color = p.secondary)
-                StatusPill(p, b)
+            Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(4.dp)) {
+                Text(displayName(b),fontSize=17.sp,fontWeight=FontWeight.SemiBold,color=p.ink,maxLines=2,overflow=TextOverflow.Ellipsis)
+                Text(b.optString("service"),fontSize=14.sp,color=p.secondary,maxLines=2,overflow=TextOverflow.Ellipsis)
+                val duration=durationMinutes(b)
+                Text("${if(duration>0) duration.toString() else "—"} phút · ${b.optInt("guestCount",1).coerceAtLeast(1)} khách",fontSize=12.sp,color=p.secondary)
+                val label=R93ParityPolicy.dashboardStateLabel(bookingCategory(b))
+                Text(label,fontSize=12.sp,fontWeight=FontWeight.SemiBold,color=p.accent,modifier=Modifier.clip(CircleShape).background(p.accent.copy(alpha=.12f)).padding(horizontal=8.dp,vertical=4.dp))
             }
-            Icon(Icons.Default.ChevronRight, null, tint = p.secondary, modifier = Modifier.size(16.dp))
+            Icon(Icons.Default.ChevronRight,null,tint=p.secondary,modifier=Modifier.size(14.dp))
         }
     }
 
@@ -5272,8 +5296,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun setTheme(value: String) {
-        themeName = value
-        getSharedPreferences("housenail_v10", MODE_PRIVATE).edit().putString("theme", value).apply()
+        val validated = R93ParityPolicy.managerTheme(value)
+        themeName = validated
+        getSharedPreferences("housenail_v10", MODE_PRIVATE).edit().putString("theme", validated).apply()
     }
 
     private fun logout() {
@@ -5429,6 +5454,11 @@ class MainActivity : ComponentActivity() {
                 paper = Color(.060f, .066f, .075f); surface = Color(.12f, .13f, .15f)
                 ink = Color(.96f, .94f, .89f); accent = Color(.84f, .70f, .47f)
                 metallic = Color(.84f, .69f, .44f)
+            }
+            "emerald" -> {
+                paper = Color(.94f, .97f, .95f); surface = Color.White
+                ink = Color(.11f, .32f, .27f); accent = Color(.06f, .32f, .24f)
+                metallic = Color(.75f, .60f, .42f)
             }
             "pearl" -> {
                 paper = Color(.995f, .978f, .976f); surface = Color.White

@@ -7,6 +7,19 @@ import java.time.LocalDateTime
 
 class R93ParityPolicyTest {
     private val p=R93ParityPolicy
+    @Test fun managerThemeChoicesMatchIpaAndPreserveSavedEmerald() {
+        assertEquals(listOf("mint","emerald","pearl","obsidian"),p.managerThemes.map{it.first})
+        assertEquals("Luxury Emerald",p.managerThemes.toMap()["emerald"])
+        assertEquals("emerald",p.managerTheme("emerald"))
+        assertEquals("mint",p.managerTheme(null));assertEquals("mint",p.managerTheme("unknown"))
+    }
+    @Test fun dashboardStatusAndReportDateMatchIpa() {
+        val selected=LocalDate.parse("2026-12-01");val today=LocalDate.parse("2026-12-13")
+        assertEquals(selected,p.staffReportStart(selected,today));assertEquals(today,p.staffReportStart(null,today))
+        assertEquals("Đã đặt",p.dashboardStateLabel("Đang chờ"))
+        assertEquals("Đang phục vụ",p.dashboardStateLabel("Đang làm"))
+        assertEquals("Cần kiểm tra",p.dashboardStateLabel("Cần kiểm tra"))
+    }
     @Test fun comparesEqualElapsedDaysAcrossMonthAndLeapYear() {
         val a=p.comparison("Tháng",LocalDate.parse("2026-03-15"),LocalDate.parse("2026-03-31"))!!
         assertEquals(28,a.days); assertEquals("2026-03-28",a.current.to.toString())

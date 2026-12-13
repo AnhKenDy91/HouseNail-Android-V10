@@ -252,9 +252,10 @@ internal fun R93AvailabilityScreen(api:ApiClient,p:MainActivity.Palette,lifecycl
 /** Staff report reads only authorized adminList results, never owner accounting endpoints. */
 @Composable
 internal fun R93StaffWorkReport(api:ApiClient,p:MainActivity.Palette,lifecycle:Lifecycle,session:String,
+    initialAnchor:LocalDate?,openRevision:Int,
     onDirectory:()->Unit,onLogin:()->Unit,onOpenBooking:(String,LocalDate)->Unit) {
-    var period by remember(session){mutableStateOf("Ngày")}
-    var anchor by remember(session){mutableStateOf(LocalDate.now(R93ParityPolicy.salonZone))}
+    var period by remember(session,openRevision){mutableStateOf("Ngày")}
+    var anchor by remember(session,openRevision){mutableStateOf(R93ParityPolicy.staffReportStart(initialAnchor,LocalDate.now(R93ParityPolicy.salonZone)))}
     val range=R93ParityPolicy.range(period,anchor)
     var report by remember(session,range){mutableStateOf<List<JSONObject>?>(null)}
     var error by remember(session,range){mutableStateOf<String?>(null)}
