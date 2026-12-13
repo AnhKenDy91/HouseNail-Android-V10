@@ -13,6 +13,15 @@ internal object R107PrintGeometry {
     fun parse(width:String,height:String):Size?=runCatching{
         Size(width.trim().replace(',','.').toDouble(),height.trim().replace(',','.').toDouble())
     }.getOrNull()
+    fun parseBleed(value:String):Double? = value.trim().replace(',','.').toDoubleOrNull()?.takeIf{it in 0.0..5.0}
+    fun printerMedia(size:Size,bleed:Double):Frame{
+        require(bleed in 0.0..5.0)
+        return Frame(0.0,0.0,(size.widthMm+2*bleed)*POINT,(size.heightMm+2*bleed)*POINT)
+    }
+    fun printerTrim(size:Size,bleed:Double):Frame{
+        require(bleed in 0.0..5.0)
+        return Frame(bleed*POINT,bleed*POINT,size.widthMm*POINT,size.heightMm*POINT)
+    }
     fun cardIndex(slot:Int,back:Boolean):Int{
         require(slot in 0..7)
         return if(back)slot xor 1 else slot

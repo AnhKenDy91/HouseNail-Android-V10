@@ -2,6 +2,13 @@ package sk.housenail.manager
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.graphics.asImageBitmap
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -66,12 +73,19 @@ internal fun PrintedCards(
         mutableStateOf(R107PrintGeometry.parse(preferences.getString("print_width_mm","85").orEmpty(),
             preferences.getString("print_height_mm","55").orEmpty()) ?: R107PrintGeometry.Size(85.0,55.0))
     }
+    var bleed by remember { mutableStateOf(R107PrintGeometry.parseBleed(preferences.getString("print_bleed_mm","3").orEmpty()) ?: 3.0) }
+    var bleedText by remember { mutableStateOf("") }
+    var templateName by remember { mutableStateOf(preferences.getString("print_template_name","").orEmpty()) }
+    var preview by remember { mutableStateOf<R107ProfessionalPrint.Preview?>(null) }
+    var previewBleed by remember { mutableStateOf(false) }
+    DisposableEffect(preview?.candidate){val candidate=preview?.candidate;onDispose{candidate?.delete()}}
     var editingSize by remember { mutableStateOf(false) }
     var widthText by remember { mutableStateOf("") }
     var heightText by remember { mutableStateOf("") }
     fun openSizeSettings() {
         widthText=size.widthMm.toString()
         heightText=size.heightMm.toString()
+        bleedText=bleed.toString()
         editingSize=true
     }
     fun ownerTicket():HNNativeSession.Ticket{
@@ -113,29 +127,70 @@ internal fun PrintedCards(
         }
     }
 
-    fun share(pdf: File) {
-        val uri = FileProvider.getUriForFile(context, context.packageName + ".printed", pdf)
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "application/pdf"
-            putExtra(Intent.EXTRA_STREAM, uri)
+    fun settings():R107ProfessionalPrint.Settings{
+        val template=R107ProfessionalPrint.template(context)
+        check(templateName.isBlank()||template.isFile){"Mẫu PDF đã mất. Chọn lại mẫu hoặc dùng HouseNail mặc định."}
+        return R107ProfessionalPrint.Settings(size,bleed,template.takeIf{it.isFile})
+    }
+    fun shareFiles(files:List<File>){
+        require(files.isNotEmpty())
+        val uris=ArrayList(files.map{FileProvider.getUriForFile(context,context.packageName+".printed",it)})
+        val intent=Intent(if(uris.size==1)Intent.ACTION_SEND else Intent.ACTION_SEND_MULTIPLE).apply{
+            type="application/pdf"
+            if(uris.size==1)putExtra(Intent.EXTRA_STREAM,uris.first())else putParcelableArrayListExtra(Intent.EXTRA_STREAM,uris)
+            clipData=android.content.ClipData.newUri(context.contentResolver,"HouseNail PDF",uris.first()).apply{
+                uris.drop(1).forEach{addItem(android.content.ClipData.Item(it))}
+            }
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        context.startActivity(Intent.createChooser(intent, "Lưu hoặc chia sẻ PDF A4"))
+        context.startActivity(Intent.createChooser(intent,if(uris.size==1)"Lưu hoặc chia sẻ PDF A4" else "Chia sẻ 2 PDF cho xưởng"))
     }
-
-    fun exportLot(lot:PrintLot) {
-        val chosenSize=size
-        run {
-            val pdf=withContext(Dispatchers.IO){
+    fun closePreview(){preview?.candidate?.delete();preview=null;previewBleed=false}
+    fun openPreview(uri:Uri?=null){
+        run{
+            val chosenSize=size;val chosenBleed=bleed
+            val result=withContext(Dispatchers.IO){
                 val t=ownerTicket()
+                var candidate:File?=null
+                try{
+                    val selected=if(uri!=null){
+                        candidate=R107ProfessionalPrint.stage(context,uri)
+                        R107ProfessionalPrint.Settings(chosenSize,chosenBleed,candidate)
+                    }else settings()
+                    val name=if(uri!=null){
+                        context.contentResolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use{cursor->
+                            if(cursor.moveToFirst())cursor.getString(0)?.take(100)else null
+                        }?:"Mẫu PDF"
+                    }else templateName.ifBlank{"HouseNail mặc định"}
+                    val rendered=R107ProfessionalPrint.preview(context,name,candidate,selected)
+                    check(HNNativeSession.isCurrent(t));rendered
+                }catch(e:Exception){candidate?.delete();throw e}
+            }
+            if(!HNNativeSession.isCurrent(ticket)){result.candidate?.delete();throw ApiClient.AuthException()}
+            closePreview();preview=result
+        }
+    }
+    val importer=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){uri->
+        if(uri!=null)openPreview(uri)
+    }
+    fun exportLot(lot:PrintLot,press:Boolean=false){
+        run{
+            val files=withContext(Dispatchers.IO){
+                val t=ownerTicket()
+                val chosen=settings()
                 val batch=api.callForSession(t,"adminPrintedOpen",JSONArray().put(lot.id))
                 val rows=batch.getJSONArray("cards")
                 require(batch.optString("batchId")==lot.id&&rows.length()==lot.count&&HNNativeSession.isCurrent(t))
-                writePrintedCardsPdf(context,lot.id,List(rows.length()){rows.getJSONObject(it).getString("code")},chosenSize)
+                val codes=List(rows.length()){rows.getJSONObject(it).getString("code")}
+                val result=if(press)R107ProfessionalPrint.press(context,lot.id,codes,chosen)
+                    else listOf(if(chosen.template!=null)R107ProfessionalPrint.a4(context,lot.id,codes,chosen)
+                        else writePrintedCardsPdf(context,lot.id,codes,chosen.size))
+                if(!HNNativeSession.isCurrent(t)){result.forEach{it.delete()};throw ApiClient.AuthException()}
+                result
             }
-            check(HNNativeSession.isCurrent(ticket))
-            lastPdf=pdf
-            share(pdf)
+            if(!HNNativeSession.isCurrent(ticket)){files.forEach{it.delete()};throw ApiClient.AuthException()}
+            if(!press)lastPdf=files.first()
+            shareFiles(files)
         }
     }
 
@@ -184,15 +239,30 @@ internal fun PrintedCards(
             item {
                 Card(Modifier.fillMaxWidth()){
                     Column(Modifier.padding(14.dp),verticalArrangement=Arrangement.spacedBy(6.dp)){
-                        Text("HouseNail mặc định",fontWeight=FontWeight.SemiBold)
-                        Text("${size.widthMm} × ${size.heightMm} mm · A4 hai mặt")
+                        Text(templateName.ifBlank{"HouseNail mặc định"},fontWeight=FontWeight.SemiBold)
+                        Text("${size.widthMm} × ${size.heightMm} mm · Tràn lề ${bleed} mm")
                         Text("Kích thước cắt thành phẩm · in 100%, lật cạnh dài",fontSize=12.sp)
-                        TextButton(onClick=::openSizeSettings,enabled=!busy){Text("Khổ in A4")}
+                        TextButton(onClick=::openSizeSettings,enabled=!busy){Text("Khổ in và tràn lề")}
+                        TextButton(onClick={openPreview()},enabled=!busy){Text("Xem trước mẫu và vị trí QR")}
+                        TextButton(onClick={importer.launch(arrayOf("application/pdf"))},enabled=!busy){Text("Đổi mẫu PDF")}
+                        if(templateName.isNotBlank())TextButton(enabled=!busy,onClick={
+                            run{
+                                withContext(Dispatchers.IO){
+                                    val t=ownerTicket()
+                                    val f=R107ProfessionalPrint.template(context)
+                                    check(!f.exists()||f.delete())
+                                    check(HNNativeSession.isCurrent(t))
+                                }
+                                check(HNNativeSession.isCurrent(ticket))
+                                templateName="";preferences.edit().remove("print_template_name").apply();lastPdf=null
+                            }
+                        }){Text("Dùng HouseNail mặc định")}
                     }
                 }
             }
             createdLot?.let{lot->item{
                 Text("Lô vừa tạo · ${lot.count} thẻ",fontWeight=FontWeight.SemiBold)
+                Button(enabled=!busy,onClick={exportLot(lot,true)},modifier=Modifier.fillMaxWidth()){Text("Xuất PDF cho xưởng")}
                 Button(enabled=!busy,onClick={exportLot(lot)},modifier=Modifier.fillMaxWidth()){Text("Tạo PDF A4 hai mặt")}
             }}
         }
@@ -203,6 +273,7 @@ internal fun PrintedCards(
             }
             items(lots, key = { it.id }) { lot ->
                 Text("${lot.count} thẻ · Đã giao ${lot.issued} · ${lot.id.take(8)}")
+                Button(enabled = !busy, onClick = { exportLot(lot,true) }) { Text("Xuất PDF cho xưởng") }
                 Button(enabled = !busy, onClick = { exportLot(lot) }) { Text("Xuất PDF A4") }
                 TextButton(enabled = !busy, onClick = { removing = lot }) { Text("Xóa khỏi lịch sử") }
             }
@@ -220,7 +291,8 @@ internal fun PrintedCards(
     }
     if(editingSize){
         val parsed=R107PrintGeometry.parse(widthText,heightText)
-        AlertDialog(onDismissRequest={editingSize=false},title={Text("Khổ in A4")},text={
+        val parsedBleed=R107PrintGeometry.parseBleed(bleedText)
+        AlertDialog(onDismissRequest={editingSize=false},title={Text("Khổ in và tràn lề")},text={
             Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
                 Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)){
                     listOf("85" to "55","85,6" to "54","90" to "55").forEach{(w,h)->
@@ -231,17 +303,49 @@ internal fun PrintedCards(
                     keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Decimal))
                 OutlinedTextField(heightText,{heightText=it.take(8)},singleLine=true,label={Text("Cao (mm)")},
                     keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Decimal))
-                if(parsed==null)Text("Nhập chiều rộng 45–100 mm và chiều cao 30–70 mm.",color=MaterialTheme.colorScheme.error,fontSize=12.sp)
-                Text("A4 dùng mẫu HouseNail mặc định, cắt theo kích thước đã chọn. Chưa hỗ trợ mẫu PDF riêng hoặc xuất tràn lề cho nhà in.",fontSize=12.sp)
+                OutlinedTextField(bleedText,{bleedText=it.take(8)},singleLine=true,label={Text("Tràn lề (mm)")},
+                    keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Decimal))
+                if(parsed==null||parsedBleed==null)Text("Nhập chiều rộng 45–100 mm, chiều cao 30–70 mm, tràn lề 0–5 mm.",color=MaterialTheme.colorScheme.error,fontSize=12.sp)
+                Text("Mẫu PDF gồm 2 trang ngang, tối đa 24 MB. Chừa ô trắng bên phải mặt sau cho QR.",fontSize=12.sp)
             }
-        },confirmButton={TextButton(enabled=parsed!=null&&!busy,onClick={
+        },confirmButton={TextButton(enabled=parsed!=null&&parsedBleed!=null&&!busy,onClick={
             parsed?.let{v->
-                size=v
-                preferences.edit().putString("print_width_mm",v.widthMm.toString()).putString("print_height_mm",v.heightMm.toString()).apply()
+                size=v;bleed=checkNotNull(parsedBleed)
+                preferences.edit().putString("print_width_mm",v.widthMm.toString()).putString("print_height_mm",v.heightMm.toString())
+                    .putString("print_bleed_mm",bleed.toString()).apply()
                 lastPdf=null
                 editingSize=false
             }
         }){Text("Lưu")}},dismissButton={TextButton(onClick={editingSize=false}){Text("Hủy")}})
+    }
+    preview?.let { shown ->
+        AlertDialog(onDismissRequest={if(!busy)closePreview()},title={Text(shown.name)},text={
+            Column(Modifier.heightIn(max=420.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){
+                Text("${size.widthMm} × ${size.heightMm} mm · Tràn lề ${bleed} mm")
+                if(shown.fullFront!=null&&shown.fullBack!=null){
+                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                        FilterChip(selected=!previewBleed,onClick={previewBleed=false},label={Text("Thành phẩm")})
+                        FilterChip(selected=previewBleed,onClick={previewBleed=true},label={Text("Tràn lề")})
+                    }
+                }
+                Text("Mặt trước",fontWeight=FontWeight.SemiBold)
+                Image((if(previewBleed)shown.fullFront?:shown.front else shown.front).asImageBitmap(),"Mặt trước",Modifier.fillMaxWidth())
+                Text("Mặt sau",fontWeight=FontWeight.SemiBold)
+                Image((if(previewBleed)shown.fullBack?:shown.back else shown.back).asImageBitmap(),"Mặt sau",Modifier.fillMaxWidth())
+                Text("QR minh họa, không phải thẻ khách. Kiểm tra vùng trắng và mép cắt trước khi lưu.",fontSize=12.sp)
+            }
+        },confirmButton={TextButton(enabled=!busy,onClick={
+            val candidate=shown.candidate
+            if(candidate==null)closePreview()else run{
+                withContext(Dispatchers.IO){
+                    val t=ownerTicket();R107ProfessionalPrint.save(context,candidate);check(HNNativeSession.isCurrent(t))
+                }
+                check(HNNativeSession.isCurrent(ticket))
+                templateName=shown.name;preferences.edit().putString("print_template_name",shown.name).apply()
+                lastPdf=null;closePreview()
+            }
+        }){Text(if(shown.candidate==null)"Đóng" else "Lưu mẫu PDF")}},
+        dismissButton={if(shown.candidate!=null)TextButton(enabled=!busy,onClick={closePreview()}){Text("Hủy")}})
     }
     removing?.let { lot ->
         AlertDialog(onDismissRequest = { removing = null }, title = { Text("Xóa lô khỏi lịch sử in?") },
@@ -254,6 +358,7 @@ internal fun PrintedCards(
                         val t=ownerTicket();val receipt=api.callForSession(t,"adminPrintedArchive",JSONArray().put(lot.id))
                         require(receipt.opt("archived")==true&&HNNativeSession.isCurrent(t))
                         File(context.cacheDir,"printed/HouseNail-QR-"+lot.id+".pdf").delete()
+                        File(context.cacheDir,"printed/"+lot.id).deleteRecursively()
                     }
                     if(lastPdf?.name=="HouseNail-QR-"+lot.id+".pdf")lastPdf=null
                     if(createdLot?.id==lot.id)createdLot=null
