@@ -318,6 +318,7 @@ class MainActivity : ComponentActivity() {
                     val next=validatedCalendarNetwork()
                     if(next!=calendarNetwork){
                         calendarNetwork=next;calendarConnectionEpoch++
+                        R93SmartReads.clear()
                         invalidateDayAuthority();invalidateReportAuthority()
                         if(authenticated&&deviceUnlocked&&next!=null)reloadDay()
                     }
@@ -3879,6 +3880,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         calendarConnectionEpoch++
+        R93SmartReads.clear()
         invalidateDayAuthority();invalidateReportAuthority()
         offlineAccess=null
         if (lockEnabled) deviceUnlocked = false

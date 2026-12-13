@@ -39,7 +39,11 @@ internal class R93ReportReader(private val api: ApiClient) {
             Cached(credential,identity,checked,full.toString())
         }.getOrNull()
         fun current():Boolean=HNNativeSession.isCurrent(credential)&&api.verifiedSessionScope()==identity
-        fun load(known:String?):JSONObject=api.callForSession(credential,"adminBusinessReportBundle",JSONArray().put(from).put(to).put(known?:JSONObject.NULL))
+        fun load(known:String?):JSONObject {
+            val args=JSONArray().put(from).put(to)
+            if(known!=null)args.put(known)
+            return api.callForSession(credential,"adminBusinessReportBundle",args)
+        }
         val known=if(force)null else prior?.entry?.version
         val response=load(known)
         check(current()){"Phiên báo cáo đã thay đổi."}

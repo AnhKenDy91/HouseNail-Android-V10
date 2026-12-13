@@ -94,6 +94,16 @@ final class ApiClient {
         return callInternal(action,args,true,expected,null);
     }
 
+    static class OptionalReadRejected extends Exception {
+        OptionalReadRejected() { super("SMART_SYNC_INVALID"); }
+    }
+
+    JSONObject fullSmartRead(HNNativeSession.Ticket expected,String action,JSONArray args)throws Exception{
+        if(expected==null||!HNCoreReadPolicyR105.supportsAction(action))
+            throw new IllegalArgumentException("Invalid full read");
+        return callInternal(action,args,false,expected,null);
+    }
+
     // SmartSync is an explicit read-only wire protocol, never a mutation retry.
     JSONObject smartRead(HNNativeSession.Ticket expected,String action,JSONArray args,JSONArray tags)throws Exception{
         if(expected==null||!Arrays.asList("adminList","adminLoyaltyList","adminBookingConfig").contains(action)||tags==null||tags.length()>1000)
@@ -132,6 +142,8 @@ final class ApiClient {
             JSONObject envelope=new JSONObject(body);
             if (code<200||code>=300||!Boolean.TRUE.equals(envelope.opt("ok"))) {
                 String reason=envelope.optString("error","Máy chủ từ chối yêu cầu.");
+                if(tags!=null&&HNCoreReadPolicyR105.optionalProtocolRejected(action,code,
+                    envelope.optString("code",""),reason)) throw new OptionalReadRejected();
                 throw new Exception(reason);
             }
             if (cache != null && code == 200) {

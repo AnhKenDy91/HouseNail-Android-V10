@@ -59,6 +59,8 @@ internal object R93HealthPolicy {
     }
     fun health(j:JSONObject):Health{
         require(j.integer("protocol")==1&&j.getString("release")=="R92")
+        val build=HNCoreReadPolicyR105.backendBuild(j.getString("release"),
+            j.opt("backendBuild") as? String)
         val checked=j.getString("checkedAt");require(time(checked)!="Chưa xác minh")
         val perf=j.getJSONObject("performance")
         val history=j.getJSONObject("scopedHistory")
@@ -72,7 +74,7 @@ internal object R93HealthPolicy {
         val window=metrics.integer("windowMinutes")
         return Health(checked,listOf(
             Section("Máy chủ và dữ liệu",listOf(
-                "Backend" to "R92","Phiên bản dữ liệu" to ready(perf.flag("versionReady")),
+                "Backend" to build,"Phiên bản dữ liệu" to ready(perf.flag("versionReady")),
                 "Chỉ mục R91" to "$count/$expected","Đồng bộ theo khách" to ready(history.flag("ready")),
                 "Báo cáo lưu sẵn" to ready(cache.flag("ready")),
                 "Bản tổng hợp còn hiệu lực" to number(cache.optionalInt("unexpired")),"Kiểm tra lúc" to time(checked))),

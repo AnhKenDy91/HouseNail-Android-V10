@@ -60,7 +60,12 @@ internal object R93SmartReads {
         }.getOrNull()
         return Request(credential,key,serial,generation,diskGeneration,prior)
     }
-    @Synchronized private fun current(r:Request)=r.generation==generation&&latest[r.key]==r.serial&&HNNativeSession.isCurrent(r.credential)
+    @Synchronized private fun scopeCurrent(r:Request)=HNCoreReadPolicyR105.sameReadScope(
+        r.generation,generation,r.diskGeneration,R93LocalStore.generation(),HNNativeSession.isCurrent(r.credential))
+    @Synchronized private fun current(r:Request)=scopeCurrent(r)&&latest[r.key]==r.serial
+    private fun checkScope(r:Request){
+        if(!scopeCurrent(r))throw java.util.concurrent.CancellationException("Read scope changed")
+    }
     @Synchronized private fun save(r:Request,value:R93DeltaPolicy.Snapshot<String>?){
         if(!current(r))return
         cache.remove(r.key)
@@ -116,6 +121,7 @@ internal object R93SmartReads {
         else->error("Unsupported action")
     }
     private fun display(req:Request,action:String,args:JSONArray,value:JSONObject):JSONObject{
+        checkScope(req)
         if(!current(req))return value
         if(action=="adminList"&&args.getString(0)==args.getString(1)){
             val day=args.getString(0)
@@ -141,9 +147,19 @@ internal object R93SmartReads {
         require(action in setOf("adminList","adminLoyaltyList","adminBookingConfig"))
         val req=begin(action,args)
         try{
+            fun fullRead():JSONObject{
+                checkScope(req)
+                save(req,null)
+                val full=api.fullSmartRead(req.credential,action,args)
+                checkScope(req)
+                return display(req,action,args,legacy(action,args,full))
+            }
+            if(action=="adminList"&&!HNCoreReadPolicyR105.calendarSupportsDelta(args.getString(0),args.getString(1)))
+                return fullRead()
             val known=JSONArray().also{a->req.prior?.tags?.forEach{a.put(it)}}
-            val wire=api.smartRead(req.credential,action,args,known)
-            check(HNNativeSession.isCurrent(req.credential))
+            val wire=try { api.smartRead(req.credential,action,args,known) }
+                catch(_:ApiClient.OptionalReadRejected) { return fullRead() }
+            checkScope(req)
             if(!wire.has("smartSyncVersion")){
                 save(req,null)
                 return display(req,action,args,legacy(action,args,wire))
@@ -164,14 +180,11 @@ internal object R93SmartReads {
                 result to build(action,args,wire,data)
             }.getOrNull()
             if(merged!=null){
-                check(HNNativeSession.isCurrent(req.credential))
+                checkScope(req)
                 save(req,merged.first)
                 return display(req,action,args,merged.second)
             }
-            save(req,null)
-            val full=api.callForSession(req.credential,action,args)
-            check(HNNativeSession.isCurrent(req.credential))
-            return display(req,action,args,legacy(action,args,full))
+            return fullRead()
         }finally{end(req)}
     }
     fun calendar(api:ApiClient,from:String,to:String):JSONArray=read(api,"adminList",JSONArray().put(from).put(to)).getJSONArray("_value")
