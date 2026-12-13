@@ -24,7 +24,7 @@ internal class R93ReportReader(private val api: ApiClient) {
     }
     private data class Cached(val credential: HNNativeSession.Ticket, val identity: String, val entry: Entry, val full: String)
     private val cache=linkedMapOf<R93ParityPolicy.Range,Cached>()
-    @Synchronized fun read(range: R93ParityPolicy.Range): Entry {
+    @Synchronized fun read(range: R93ParityPolicy.Range,force:Boolean=false): Entry {
         val credential=HNNativeSession.current()
         val identity=api.verifiedSessionScope()
         check(identity.startsWith("owner\n")&&HNNativeSession.isCurrent(credential)){"Chỉ chủ tiệm được xem báo cáo."}
@@ -40,20 +40,27 @@ internal class R93ReportReader(private val api: ApiClient) {
         }.getOrNull()
         fun current():Boolean=HNNativeSession.isCurrent(credential)&&api.verifiedSessionScope()==identity
         fun load(known:String?):JSONObject=api.callForSession(credential,"adminBusinessReportBundle",JSONArray().put(from).put(to).put(known?:JSONObject.NULL))
-        var bundle=load(prior?.entry?.version)
+        val known=if(force)null else prior?.entry?.version
+        val response=load(known)
         check(current()){"Phiên báo cáo đã thay đổi."}
-        if(bundle.opt("unchanged")==true){
-            val exact=prior!=null&&bundle.opt("protocol")==1&&bundle.optString("from")==from&&bundle.optString("to")==to&&bundle.optString("snapshotVersion")==prior.entry.version
-            if(exact&&prior!=null){
-                // Revalidate the original complete response before returning a fresh result.
-                bundle=JSONObject(prior.full)
-            }else{
-                cache.remove(range);R93LocalStore.discardTransport(credential,diskGeneration,key);bundle=load(null)
-                check(current()){"Phiên báo cáo đã thay đổi."}
-            }
+        fun validated(received:JSONObject,tag:String?):Pair<JSONObject,Entry>{
+            val full=if(received.opt("unchanged")==true){
+                require(tag!=null&&prior!=null&&received.opt("protocol")==1&&received.optString("from")==from&&
+                    received.optString("to")==to&&received.optString("snapshotVersion")==tag&&prior.entry.version==tag)
+                JSONObject(prior.full)
+            }else received
+            return full to validate(full,range)
         }
-        val value=validate(bundle,range)
-        check(HNNativeSession.isCurrent(credential)){"Phiên báo cáo đã thay đổi."}
+        val (bundle,value)=try{validated(response,known)}
+        catch(e:Exception){
+            if(known==null)throw e
+            // Retry only invalid conditional read payloads, once, without a version.
+            cache.remove(range);R93LocalStore.discardTransport(credential,diskGeneration,key)
+            val full=load(null)
+            check(current()){"Phiên báo cáo đã thay đổi."}
+            validated(full,null)
+        }
+        check(current()){"Phiên báo cáo đã thay đổi."}
         val full=bundle.toString()
         if(full.toByteArray(Charsets.UTF_8).size<=1_100_000){
             cache.remove(range);cache[range]=Cached(credential,identity,value,full)

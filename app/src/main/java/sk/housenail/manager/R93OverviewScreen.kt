@@ -54,11 +54,13 @@ internal fun R93OwnerOverview(
     val gold=Color(0xFFE0CCA0)
     val today=LocalDate.now(R93ParityPolicy.salonZone)
     LaunchedEffect(session,period,range,refresh) {
+        var forceNext=refresh>0
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while(true) {
                 busy=true
                 try {
-                    val value=withContext(Dispatchers.IO){ reader.read(range) }
+                    val value=withContext(Dispatchers.IO){ reader.read(range,force=forceNext) }
+                    forceNext=false
                     entry=value; error=null
                     val comparison=R93ParityPolicy.comparison(period,anchor,LocalDate.now(R93ParityPolicy.salonZone))
                     previous=null

@@ -391,6 +391,7 @@ class MainActivity : ComponentActivity() {
                     if (!id.isNullOrBlank()) {
                         selectedBooking = list.firstOrNull { it.optString("id") == id }
                         selectedBooking?.let { bookingFilter = bookingCategory(it) }
+                        if(selectedBooking==null)toast("Lịch không còn trong ngày đã xác minh hoặc bạn không có quyền xem.")
                         bookingSearch = ""
                         pendingAlertBookingId = null
                     }
@@ -922,7 +923,13 @@ class MainActivity : ComponentActivity() {
                                 tab == 3 -> tabState.SaveableStateProvider(3) { Customers(p) }
                                 else -> tabState.SaveableStateProvider(4) {
                                     if (staffAccount) R93StaffWorkReport(api, p, lifecycle, r93Session,
-                                        { screen = "staff-directory" }, ::openLogin)
+                                        { screen = "staff-directory" }, ::openLogin) { id, day ->
+                                        if(authenticated&&staffAccount&&deviceUnlocked&&!actionLoading&&id.isNotBlank()){
+                                            selectedBooking=null;selectedMember=null;tabBookingDetails.remove(1)
+                                            screen="main";tab=1;selectCalendarDay(day)
+                                            pendingAlertBookingId=id;reloadDay()
+                                        }
+                                    }
                                     else MoreScreen(p)
                                 }
                             }
@@ -2401,7 +2408,8 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun MemberDetail(p: Palette, phone: String) {
-        var card by remember(phone) { mutableStateOf<JSONObject?>(null) }
+        var card by remember(phone,r93Session) { mutableStateOf<JSONObject?>(null) }
+        var retainedPreview by remember(phone,r93Session) { mutableStateOf<JSONObject?>(null) }
         var noShowCount by remember(phone) { mutableStateOf<Int?>(null) }
         var count by remember(phone) { mutableIntStateOf(1) }
         var lockReason by remember(phone) { mutableStateOf("") }
@@ -2436,19 +2444,34 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(phone, memberRefresh,session) {
             busy = true
             undoPreview=null;undoTicket=null;undoCheckedAt=-1L
+            confirmVisit=false;confirmReward=false;confirmLock=false;confirmDelete=null;confirmDuplicate=null;bookingChoices=emptyList()
             fresh=false
             visitRecovery=withContext(Dispatchers.IO){R93VisitJournal.requiresRecovery()}
             unassignedPrinted = false
             try {
                 val results = withContext(Dispatchers.IO) {
-                    api.callArray("adminLoyaltyFind", JSONArray().put(phone))
+                    val ticket=HNNativeSession.current()
+                    val identity=api.verifiedSessionScope()
+                    check(HNNativeSession.isCurrent(ticket))
+                    val result=api.callForSession(ticket,"adminLoyaltyFind",JSONArray().put(phone)).getJSONArray("_value")
+                    check(HNNativeSession.isCurrent(ticket)&&api.verifiedSessionScope()==identity&&HNNativeSession.isCurrent(ticket))
+                    result
                 }
                 if(results.length()==0&&Regex("HNP[A-F0-9]{32}").matches(phone)){
                     val stock=withContext(Dispatchers.IO){api.call("adminPrintedInspect",JSONArray().put(phone))}
                     require(stock.optInt("version")==1&&stock.optString("code")==phone)
                     unassignedPrinted=stock.optString("state")=="unused"
                 }
-                card = if (results.length() == 1) results.optJSONObject(0) else null
+                val found=if(results.length()==1)results.getJSONObject(0) else null
+                val prior=card?:retainedPreview
+                if(found!=null&&prior!=null&&R96MemberQrPolicy.sameIssuance(
+                    found.opt("cardId") as? String,found.opt("createdAt") as? String,found.opt("digitalQr") as? String,
+                    prior.opt("cardId") as? String,prior.opt("createdAt") as? String,prior.opt("digitalQr") as? String)&&
+                    R96MemberQrPolicy.matrix(found)==null){
+                    R96MemberQrPolicy.matrix(prior)?.let{found.put("qrMatrixV1",JSONArray(it))}
+                }
+                if(card?.toString()!=found?.toString())card=found
+                retainedPreview=null
                 fresh=card?.let{it.optString("cardId").isNotBlank()&&it.optString("createdAt").let{v->v.isNotBlank()&&v!="null"}}==true&&authenticated&&session==r93Session
                 feedback = if (results.length() > 1) "Có nhiều thẻ trùng số. Hãy xử lý trên website." else if(unassignedPrinted) "QR in chưa gắn với hồ sơ khách." else if(results.length()==0) "Không tìm thấy thẻ." else ""
                 noShowCount = if (staffAccount) null else try {
@@ -2456,12 +2479,15 @@ class MainActivity : ComponentActivity() {
                         api.callArray("adminNoShowCustomerInfo", JSONArray().put(JSONArray().put(phone)))
                     }
                     details.optJSONObject(0)?.optInt("noShowCount")
-                } catch (_: Exception) { null }
+                } catch (e:kotlinx.coroutines.CancellationException){throw e}
+                catch(e:ApiClient.AuthException){throw e}
+                catch (_: Exception) { null }
             } catch (e:kotlinx.coroutines.CancellationException){throw e}
-            catch (e:ApiClient.AuthException){openLogin()}
+            catch (e:ApiClient.AuthException){retainedPreview=null;card=null;fresh=false;openLogin()}
             catch (e: Exception) {
-                fresh=false;card = null
-                feedback = e.message ?: "Không thể tải thông tin thẻ."
+                retainedPreview=if(e is java.io.IOException&&authenticated&&session==r93Session&&HNNativeSession.hasVerifiedIdentity())card?:retainedPreview else null
+                fresh=false;card=null;noShowCount=null;showPaperManagement=false
+                feedback = "Chưa xác minh được thẻ. Hãy kiểm tra kết nối và tải lại."
             } finally { busy = false }
         }
 
@@ -2669,6 +2695,12 @@ class MainActivity : ComponentActivity() {
                 OutlinedButton(onClick = {
                     printedCodeToBind = phone; printedDigitalScan=null; selectedMember = null; screen = "printed-cards"
                 }, enabled = !busy) { Text("Gắn mã vừa quét bằng số điện thoại") }
+            }
+            if(card==null)retainedPreview?.let{preview->
+                item {
+                    Text("Bản xác nhận trước · chỉ xem. Tải lại trước khi thao tác.",color=p.secondary,fontSize=12.sp)
+                    VIPMemberCard(p,preview)
+                }
             }
             card?.let { c ->
                 item { VIPMemberCard(p, c) }
@@ -2948,7 +2980,7 @@ class MainActivity : ComponentActivity() {
                 check(api.verifyOwnerSession() == "owner") { "Chỉ chủ tiệm được xem báo cáo." }
                 val from = start.format(dayFmt)
                 val to = end.format(dayFmt)
-                val bundle = r93ReportReader.read(R93ParityPolicy.Range(start,end))
+                val bundle = r93ReportReader.read(R93ParityPolicy.Range(start,end),force=true)
                 val data = bundle.bookings
                 val summary = loadServiceVisitSummary(from, to, data, bundle.report)
                 withContext(Dispatchers.Main) {
@@ -4962,17 +4994,28 @@ class MainActivity : ComponentActivity() {
                     .format(DateTimeFormatter.ofPattern("HH:mm dd/MM/yyyy", Locale.forLanguageTag("vi-VN")))
             }.getOrNull()
         }
-        val qr=remember(cardId) {
+        val code=card.opt("digitalQr") as? String
+        val matrix=R96MemberQrPolicy.matrix(card)
+        val qr=remember(cardId,card.optString("createdAt"),code,matrix) {
             runCatching {
-                val id = memberIdentifier(cardId) ?: return@runCatching null
-                val payload = android.net.Uri.parse("https://housenail.sk/admin.html").buildUpon()
-                    .appendQueryParameter("tab", "loyalty").appendQueryParameter("memberPhone", id).build().toString()
-                val hints = mapOf(com.google.zxing.EncodeHintType.ERROR_CORRECTION to com.google.zxing.qrcode.decoder.ErrorCorrectionLevel.M)
-                val bits=QRCodeWriter().encode(payload,BarcodeFormat.QR_CODE,256,256,hints)
-                val image=Bitmap.createBitmap(256,256,Bitmap.Config.ARGB_8888)
-                for(x in 0 until 256) for(y in 0 until 256)
-                    image.setPixel(x,y,if(bits[x,y]) android.graphics.Color.BLACK else android.graphics.Color.WHITE)
-                image
+                if(!R96MemberQrPolicy.validCode(code))return@runCatching null
+                if(matrix!=null){
+                    val step=4
+                    val side=(matrix.size+8)*step
+                    val pixels=IntArray(side*side){android.graphics.Color.WHITE}
+                    matrix.forEachIndexed{y,row->row.forEachIndexed{x,value->
+                        if(value=='1')for(dy in 0 until step)for(dx in 0 until step)
+                            pixels[((y+4)*step+dy)*side+(x+4)*step+dx]=android.graphics.Color.BLACK
+                    }}
+                    Bitmap.createBitmap(pixels,side,side,Bitmap.Config.ARGB_8888)
+                }else{
+                    val payload=android.net.Uri.parse("https://housenail.sk/admin.html").buildUpon()
+                        .appendQueryParameter("tab","loyalty").appendQueryParameter("memberPhone",code!!).build().toString()
+                    val hints=mapOf(com.google.zxing.EncodeHintType.ERROR_CORRECTION to com.google.zxing.qrcode.decoder.ErrorCorrectionLevel.M)
+                    val bits=QRCodeWriter().encode(payload,BarcodeFormat.QR_CODE,256,256,hints)
+                    val pixels=IntArray(256*256){i->if(bits[i%256,i/256])android.graphics.Color.BLACK else android.graphics.Color.WHITE}
+                    Bitmap.createBitmap(pixels,256,256,Bitmap.Config.ARGB_8888)
+                }
             }.getOrNull()
         }
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
@@ -5005,6 +5048,8 @@ class MainActivity : ComponentActivity() {
                 if(qr!=null) Box(Modifier.size(112.dp).clip(RoundedCornerShape(12.dp))
                     .background(Color.White).padding(7.dp),contentAlignment=Alignment.Center) {
                     Image(qr.asImageBitmap(),"QR thẻ khách HouseNail",Modifier.fillMaxSize())
+                } else Box(Modifier.size(112.dp),contentAlignment=Alignment.Center){
+                    Text("QR chưa xác minh",color=gold,fontSize=11.sp)
                 }
             }
             HorizontalDivider(color=gold.copy(alpha=.45f))

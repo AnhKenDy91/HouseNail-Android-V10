@@ -88,3 +88,9 @@ The IPA is not converted into an APK. Android remains native Kotlin/Compose, usi
 - Successful Android lint, unit tests and build, then release signature continuity and versionCode verification against actual distributed Android app.
 
 Debug artifacts are QA only. Release variants are disabled on this QA branch. Do not merge this branch into a production/release branch, publish to Google Play, or replace a customer's installed app before these gates pass. No production backend changes are part of this port.
+
+## Android R94–R96 incremental parity: staff report, report recovery, member QR
+- Staff report now uses iOS V130 day status buckets, week days and seven-day month buckets, interactive chart, status filters and date/time booking rows. Opening a row requires a recent server-confirmed staff read, current credential, validated connectivity and matching connection epoch. The calendar reads the exact day again and opens only a matching booking ID; no stale report row authorizes a write.
+- Detailed owner reports and manual overview refresh request a full report bundle. Invalid conditional payloads trigger one full-read recovery; malformed full reports still fail closed.
+- Electronic member QR uses the server digitalQr and validated qrMatrixV1, never a phone or paper ID. Missing matrix can reuse only the exact card issuance and digital code. Transport failures preserve a separate, read-only same-session card preview; unresolved identity/permission errors discard it.
+- Added pure policy tests for report buckets, read confirmation expiry/reconnect and QR code/matrix/issuance validation. CI and real-device/backend checks are required. Remaining R95/R96 calendar retention, offline history, availability and inbox parity remain release blockers.
