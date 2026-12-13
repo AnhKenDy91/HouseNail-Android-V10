@@ -1,7 +1,7 @@
 name: Build HouseNail Android V10 APK
 on:
   push:
-    branches: [main]
+    branches: [integration/android-150-r93-parity-qa]
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,6 +11,10 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify R106 canonical source
+        run: python3 scripts/verify-r106-source.py
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -54,5 +58,7 @@ jobs:
         if: success()
         with:
           name: HouseNail-Android-V10-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            hn-build-source.json
           if-no-files-found: error

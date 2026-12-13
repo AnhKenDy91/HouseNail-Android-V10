@@ -1,0 +1,20 @@
+{
+  "release": "R106-unified-system",
+  "component": "manager-android",
+  "repository": "AnhKenDy91/HouseNail-Android-V10",
+  "branch": "integration/android-150-r93-parity-qa",
+  "baseCommit": "50793c51fc1339e85d4a2725f9f2066107124817",
+  "version": "21.10.152-qa",
+  "versionCode": 152,
+  "versionFile": "app/build.gradle.kts",
+  "requiredFiles": [
+    "app/src/main/java/sk/housenail/manager/R102LiveSync.kt",
+    "app/src/main/java/sk/housenail/manager/R105StabilityPolicy.kt",
+    "app/src/main/java/sk/housenail/manager/R93PaperAssignment.kt",
+    "app/src/main/java/sk/housenail/manager/R93PaperManagement.kt",
+    "app/src/main/java/sk/housenail/manager/R93ReportReader.kt",
+    "app/src/main/java/sk/housenail/manager/MainActivity.kt",
+    "app/src/test/java/sk/housenail/manager/R102CursorGateTest.kt"
+  ],
+  "releaseStatus": "QA only; not production-approved"
+}

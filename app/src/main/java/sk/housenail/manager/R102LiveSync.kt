@@ -15,8 +15,11 @@ import java.util.concurrent.TimeUnit
 internal class R102CursorGate {
     private var cursor: String? = null
     fun reset() { cursor = null }
+    fun valid(type: String, next: String): Boolean =
+        type in setOf("ready", "change") && next.length == 64 &&
+            next.all { it in '0'..'9' || it in 'a'..'f' }
     fun accept(type: String, next: String): Boolean {
-        if (type !in setOf("ready", "change") || !next.matches(Regex("[a-f0-9]{64}")) || next == cursor) return false
+        if (!valid(type, next) || next == cursor) return false
         cursor = next
         return true
     }
@@ -62,6 +65,7 @@ internal class R102ManagerLive : AutoCloseable {
     private var failures = 0
     private var pending = false
     private var closed = false
+    private var transportOpened = false
 
     @Synchronized fun tick(ticket: HNNativeSession.Ticket?) {
         if (closed) return
@@ -76,8 +80,15 @@ internal class R102ManagerLive : AutoCloseable {
             retire(); gate.reset(); authEpoch = ticket.epoch
             pending = true; failures = 0; next = 0L
         }
-        if (authCookie != ticket.cookie) { retire(); authCookie = ticket.cookie; next = 0L }
-        if (socket != null && now >= lease) { retire(); next = now + 1000L }
+        if (authCookie != ticket.cookie) {
+            retire(); gate.reset(); authCookie = ticket.cookie; pending = true
+            failures = 0; next = 0L
+        }
+        if (socket != null && now >= lease) {
+            val opened = transportOpened
+            retire()
+            next = now + (if (opened) 1000L else failureDelay())
+        }
         if (socket != null || now < next) return
         val req = Request.Builder().url("wss://housenail.sk/api/admin/live?stream=1")
             .header("Origin", "https://housenail.sk").header("Cookie", ticket.cookie).build()
@@ -93,24 +104,31 @@ internal class R102ManagerLive : AutoCloseable {
         })
     }
 
-    private fun retire() { val old = socket; socket = null; old?.cancel() }
+    private fun failureDelay(): Long {
+        val delay = minOf(300_000L, 10_000L * (1L shl minOf(failures, 5)))
+        failures = minOf(6, failures + 1)
+        return delay
+    }
+    private fun retire() { val old = socket; socket = null; transportOpened = false; old?.cancel() }
     @Synchronized private fun opened(ws: WebSocket) {
         if (ws !== socket || closed) { ws.cancel(); return }
         lease = SystemClock.elapsedRealtime() + 100_000L
-        failures = 0
+        transportOpened = true
     }
     @Synchronized private fun message(ws: WebSocket, raw: String) {
         if (closed || ws !== socket || raw.length > 256) return
-        if (raw == "refresh") { pending = true; return }
+        if (raw == "refresh") { failures = 0; pending = true; return }
         val value = runCatching { JSONObject(raw) }.getOrNull() ?: return
         val type = value.opt("type") as? String ?: return
         val cursor = value.opt("cursor") as? String ?: return
+        if (!gate.valid(type, cursor)) return
+        failures = 0
         if (gate.accept(type, cursor)) pending = true
     }
     @Synchronized private fun ended(ws: WebSocket) {
         if (ws !== socket) return
-        socket = null; failures = minOf(6, failures + 1)
-        next = SystemClock.elapsedRealtime() + minOf(300_000L, 10_000L * (1L shl failures))
+        socket = null; transportOpened = false
+        next = SystemClock.elapsedRealtime() + failureDelay()
     }
     @Synchronized fun consumeHint(): Boolean {
         val result = pending; pending = false; return result
