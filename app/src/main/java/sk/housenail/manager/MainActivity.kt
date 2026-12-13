@@ -948,7 +948,11 @@ class MainActivity : ComponentActivity() {
                             when {
                                 screen == "password" -> R93PasswordScreen(api,p,r93Session,lifecycle,window,::openLogin)
                                 screen == "sessions" -> R93SessionsScreen(api,p,r93Session,lifecycle,::openLogin)
-                                screen == "inbox" -> R93InboxScreen(api,p,r93Session,lifecycle,::openLogin){row->
+                                screen == "inbox" -> R97InboxScreen(api,p,r93Session,lifecycle,::openLogin,{card->
+                                    if(authenticated&&deviceUnlocked&&memberIdentifier(card)==card){
+                                        screen="main";selectedBooking=null;selectedMember=card;tab=3
+                                    }
+                                }){row->
                                     if(authenticated&&deviceUnlocked){
                                         val day=runCatching{LocalDate.parse(row.optString("date"))}.getOrNull()
                                         if(day!=null){
@@ -1146,7 +1150,7 @@ class MainActivity : ComponentActivity() {
                     Text(title, fontSize = 22.sp, fontWeight = FontWeight.SemiBold,
                         color = p.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                R93InboxButton(p,r93Session){
+                R97InboxButton(api,p,r93Session,lifecycle){
                     if(authenticated&&deviceUnlocked&&!editorOpen){
                         selectedBooking=null;selectedMember=null;reportSelected=null;insightSelected=null
                         smartPaper=null;smartProof=null;printedCodeToBind=null;printedDigitalScan=null;screen="inbox"
