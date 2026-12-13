@@ -35,8 +35,16 @@ jobs:
       - name: Check and compile APK
         run: |
           set +e
-          gradle --no-daemon --stacktrace :app:lintDebug :app:testDebugUnitTest :app:assembleDebug
-          status=$?
+          # Retry infrastructure throttling only; do not skip lint or unit tests.
+          status=1
+          for attempt in 1 2 3; do
+            gradle --no-daemon --stacktrace :app:lintDebug :app:testDebugUnitTest :app:assembleDebug > /tmp/hn-gradle.log 2>&1
+            status=$?
+            cat /tmp/hn-gradle.log
+            [ "$status" -eq 0 ] && break
+            if ! grep -Eq 'Received status code 429|Too Many Requests|Connection reset|Read timed out' /tmp/hn-gradle.log; then break; fi
+            [ "$attempt" -lt 3 ] && sleep $((attempt * 15))
+          done
           if [ "$status" -ne 0 ]; then
             find app/build -name 'lint-results-debug.txt' -exec cat {} \;
           fi

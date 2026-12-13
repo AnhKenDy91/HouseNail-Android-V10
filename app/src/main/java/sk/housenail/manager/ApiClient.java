@@ -79,10 +79,30 @@ final class ApiClient {
         finally { if(conn!=null) conn.disconnect(); }
     }
 
-    JSONObject call(String action, JSONArray args) throws Exception { return callInternal(action,args,true); }
+    JSONObject call(String action, JSONArray args) throws Exception { return callInternal(action,args,true,null,null); }
 
-    private JSONObject callInternal(String action, JSONArray args, boolean allowCache) throws Exception {
+    // Bind writes and their reconciliation reads to the initiating credential epoch.
+    JSONObject callForSession(HNNativeSession.Ticket expected,String action,JSONArray args) throws Exception {
+        if(expected==null)throw new AuthException();
+        return callInternal(action,args,true,expected,null);
+    }
+
+    // SmartSync is an explicit read-only wire protocol, never a mutation retry.
+    JSONObject smartRead(HNNativeSession.Ticket expected,String action,JSONArray args,JSONArray tags)throws Exception{
+        if(expected==null||!Arrays.asList("adminList","adminLoyaltyList","adminBookingConfig").contains(action)||tags==null||tags.length()>1000)
+            throw new IllegalArgumentException("Invalid SmartSync request");
+        HashSet<String> seen=new HashSet<>();
+        for(int i=0;i<tags.length();i++){
+            Object tag=tags.get(i);
+            if(!(tag instanceof String)||!((String)tag).matches("[0-9a-f]{32}")||!seen.add((String)tag))
+                throw new IllegalArgumentException("Invalid SmartSync tag");
+        }
+        return callInternal(action,args,false,expected,tags);
+    }
+
+    private JSONObject callInternal(String action, JSONArray args, boolean allowCache,HNNativeSession.Ticket expected,JSONArray tags) throws Exception {
         HNNativeSession.Ticket ticket = HNNativeSession.current();
+        if(expected!=null&&!HNNativeSession.isCurrent(expected))throw new Exception("Phiên đăng nhập đã thay đổi.");
         JSONArray actual = args == null ? new JSONArray() : args;
         HNVerifiedCache.Ticket cache = allowCache ? HNVerifiedCache.begin(ticket,action,actual) : null;
         HttpURLConnection conn = open(API);
@@ -92,6 +112,8 @@ final class ApiClient {
             JSONObject payload = new JSONObject().put("action",action).put("args",actual);
             if (cache != null) payload.put("readCache", new JSONObject().put("version",1)
                 .put("known",cache.version == null ? JSONObject.NULL : cache.version));
+            if(tags!=null)payload.put("smartSync",new JSONObject().put("version",1).put("known",tags));
+            ensureCurrent(ticket,200);
             write(conn,payload);
             int code=conn.getResponseCode();
             ensureCurrent(ticket,code);
@@ -122,7 +144,7 @@ final class ApiClient {
             }
         } finally { conn.disconnect(); if(cache!=null) HNVerifiedCache.end(cache); }
         // Only exact allowlisted reads can enter the full-read fallback.
-        if (retryFull) { ensureCurrent(ticket,200); return callInternal(action,actual,false); }
+        if (retryFull) { ensureCurrent(ticket,200); return callInternal(action,actual,false,ticket,null); }
         throw new Exception("Không đọc được phản hồi máy chủ.");
     }
     JSONArray callArray(String action, JSONArray args) throws Exception {

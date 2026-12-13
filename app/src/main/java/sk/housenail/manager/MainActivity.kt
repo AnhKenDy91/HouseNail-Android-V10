@@ -155,6 +155,7 @@ class MainActivity : ComponentActivity() {
     private var pendingReportExport: String? = null
     private var reportRows by mutableStateOf<List<JSONObject>>(emptyList())
     private var reportVisits by mutableStateOf<ServiceVisitSummary?>(null)
+    private var r93FullReport by mutableStateOf<R93ReportReader.Entry?>(null)
     private var reportVisitError by mutableStateOf("")
     private var reportGeneration = 0
     private var insightGeneration = 0
@@ -353,7 +354,7 @@ class MainActivity : ComponentActivity() {
         val generation = ++bookingLoadGeneration
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                val arr = api.callArray("adminList", JSONArray().put(day).put(day))
+                val arr = R93SmartReads.calendar(api,day,day)
                 val list = validatedDayRows(day, arr)
                 withContext(Dispatchers.Main) {
                     if (!HNCalendarReadPolicy.accepts(day, selectedDay.format(dayFmt), generation, bookingLoadGeneration, authenticated)) return@withContext
@@ -434,7 +435,7 @@ class MainActivity : ComponentActivity() {
                 var result: JSONObject
                 do {
                     result = withContext(Dispatchers.IO) {
-                        api.call("adminLoyaltyList", JSONArray().put(page).put(requested))
+                        R93SmartReads.members(api,page,requested)
                     }
                     if (request != memberRequest) return@launch
                     val items = result.optJSONArray("items") ?: JSONArray()
@@ -519,6 +520,7 @@ class MainActivity : ComponentActivity() {
         r93Session = UUID.randomUUID().toString()
         authenticated = false
         HNNativeSession.invalidate()
+        R93SmartReads.clear()
         HNVerifiedCache.clear()
         editorRequestGeneration++
         editorOpen = false
@@ -552,6 +554,7 @@ class MainActivity : ComponentActivity() {
         reportRows = emptyList()
         insightRows = emptyList()
         reportVisits = null
+        r93FullReport = null
         insightVisits = null
         reportVisitError = ""
         insightVisitError = ""
@@ -818,6 +821,7 @@ class MainActivity : ComponentActivity() {
                                     PrintedCards(api, printedCodeToBind, ::memberIdentifier, ::normalizePhone, { paper -> openSmartLink(paper) }, { id ->
                                     screen = "main"; printedCodeToBind = null; selectedMember = id; memberRefresh++; loadMembers()
                                 }, ::openLogin)
+                                !staffAccount && screen == "marketing" -> R93MarketingScreen(api,p,lifecycle,r93Session,::openLogin)
                                 !staffAccount && screen == "staff-management" -> StaffManagementScreen(api, ::openLogin)
                                 !staffAccount && screen == "booking-hub" -> BookingOperationsHub(p)
                                 !staffAccount && screen == "booking-capacity" -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) { BookingCapacitySettings(p) }
@@ -903,6 +907,7 @@ class MainActivity : ComponentActivity() {
             screen == "insights" -> if(insightSelected==null)"Khách hàng 360°" else insightSelected!!
             screen == "diagnostics" -> "Chẩn đoán kết nối"
             screen == "sync" -> "Bộ nhớ & đồng bộ"
+            screen == "marketing" -> "Smart Marketing"
             screen == "staff-management" -> "Quản lý nhân viên"
             screen == "booking-hub" -> "Quản lý website & lịch"
             screen == "booking-capacity" -> "Sức chứa & đặt lịch nhóm"
@@ -1110,7 +1115,7 @@ class MainActivity : ComponentActivity() {
                 R93OwnerOverview(r93ReportReader,p,lifecycle,r93Session,
                     {period,anchor->reportPeriod=period;reportAnchor=anchor;reportCustom=null;reportSelected=null;screen="reports"},::openLogin)
             }
-            // Marketing remains a separate parity gate; no inert or unauthorized campaign control is shown.
+            if(!staffAccount) item { VIPPanel(p) { SettingsLink(p,"Smart Marketing · Chiến dịch & ưu đãi",Icons.Default.Campaign){screen="marketing"} } }
             item {Text("HOUSE NAIL",fontSize=10.sp,letterSpacing=2.sp,color=p.secondary,
                 textAlign=TextAlign.Center,modifier=Modifier.fillMaxWidth().padding(top=5.dp))}
         }
@@ -1261,7 +1266,7 @@ class MainActivity : ComponentActivity() {
         if (moving == null) {
             lifecycleScope.launch(Dispatchers.IO) {
                 try {
-                    val config = api.call("adminBookingConfig", JSONArray())
+                    val config = R93SmartReads.catalog(api)
                     val rows = config.optJSONArray("services") ?: JSONArray()
                     val services = (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }
                     withContext(Dispatchers.Main) {
@@ -1299,7 +1304,7 @@ class MainActivity : ComponentActivity() {
         editorSlotsBusy = true
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                val config = api.call("adminBookingConfig", JSONArray())
+                val config = R93SmartReads.catalog(api)
                 val serviceRows = config.optJSONArray("services") ?: JSONArray()
                 val freshServices = (0 until serviceRows.length()).mapNotNull { serviceRows.optJSONObject(it) }
                 val limit = guestLimit(config)
@@ -1713,6 +1718,7 @@ class MainActivity : ComponentActivity() {
         var confirmComplete by remember(id, version, revision, receipt) { mutableStateOf(false) }
         var confirmBookingReward by remember(id, version, revision, receipt) { mutableStateOf(false) }
         var confirmUndoAttendance by remember(id, version, revision, receipt) { mutableStateOf(false) }
+        var showAssignment by remember(id,r93Session) { mutableStateOf(false) }
         var updating by remember(id) { mutableStateOf(false) }
         val bookingScope = rememberCoroutineScope()
         val stage = b.optString("serviceStage", "pending")
@@ -1820,6 +1826,14 @@ class MainActivity : ComponentActivity() {
                     b.optString("note").takeIf(String::isNotBlank)?.let { Text(it,color=p.secondary) }
                 }
             }
+            if(!staffAccount && matchesCalendarFilter(b,"Lịch còn lại")) item {
+                VIPPanel(p){
+                    Text("Phân công nhân viên",fontWeight=FontWeight.SemiBold,color=p.ink)
+                    val count=b.optJSONArray("staffIds")?.length()
+                    Text(if(count==null)"Chưa xác minh danh sách" else if(count==0)"Chưa phân công" else "$count nhân viên đã phân công",fontSize=13.sp,color=p.secondary)
+                    OutlinedButton(onClick={showAssignment=true},enabled=!updating&&!loading,modifier=Modifier.fillMaxWidth()){Text("Chọn nhân viên")}
+                }
+            }
             if (bookingCategory(b) == "Hoàn thành" && !staffAccount) item {
                 OutlinedButton(onClick = { confirmUndoAttendance = true }) { Text("Hoàn tác xác nhận đã đến") }
             }
@@ -1852,6 +1866,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        if(showAssignment&&!staffAccount&&authenticated) R93AssignmentEditor(api,p,lifecycle,r93Session,id,b.optString("date"),{showAssignment=false},{reloadDay();reportRefresh++},::openLogin)
         if (confirmUndoAttendance) AlertDialog(
             onDismissRequest = { confirmUndoAttendance = false },
             title = { Text("Hoàn tác xác nhận đã đến?") },
@@ -2636,6 +2651,7 @@ class MainActivity : ComponentActivity() {
         reportBusy = true
         reportError = ""
         reportVisits = null
+        r93FullReport = null
         reportVisitError = ""
         val (start, end) = range
         lifecycleScope.launch(Dispatchers.IO) {
@@ -2651,6 +2667,7 @@ class MainActivity : ComponentActivity() {
                         reportRange == range) {
                         reportRows = data
                         reportVisits = summary
+                        r93FullReport = bundle
                     }
                 }
             } catch (_: ApiClient.AuthException) {
@@ -2824,6 +2841,7 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(Unit) { while (true) { now = java.time.LocalDateTime.now(zone); delay(60_000L) } }
         val summary = reportVisits
         val verified = reportRange == range && !reportBusy && reportError.isBlank() && summary != null
+        var attendanceEntry by remember(r93Session,range){mutableStateOf<R93ReportReader.Entry?>(null)}
         val pending = reportFilter("Chưa hoàn thành", reportRows, false)
         val remaining = pending.filter {
             Manager128Policy.isRemaining(it.optString("date"), it.optString("endTime"),
@@ -2983,6 +3001,25 @@ class MainActivity : ComponentActivity() {
                                 LabelLine(p, "Số người theo lịch hoàn thành", summary.knownPeople?.toString() ?: "—")
                                 LabelLine(p, "Lượt chưa rõ số người", summary.unknownPeopleVisits?.toString() ?: "—")
                                 Text("Điểm tích lũy không đồng nghĩa số người.", color = p.secondary, fontSize = 12.sp)
+                                r93FullReport?.report?.optJSONObject("accounting")?.let{a->
+                                    LabelLine(p,"Số người đặt lịch",a.getInt("bookedPeople").toString())
+                                    LabelLine(p,"Số người thực tế đã xác nhận",a.getInt("confirmedActualPeople").toString())
+                                    LabelLine(p,"Lịch chưa xác nhận số người",a.getInt("unknownActualAppointments").toString())
+                                    OutlinedButton(onClick={attendanceEntry=r93FullReport},enabled=verified&&!reconcileBusy,modifier=Modifier.fillMaxWidth()){Text("Xác nhận số người thực tế")}
+                                }
+                                r93FullReport?.report?.optJSONObject("staffAssignments")?.let{a->
+                                    HorizontalDivider(color=p.border)
+                                    SectionTitle(p,"Phân công nhân viên")
+                                    LabelLine(p,"Có phân công",a.optInt("uniqueAssigned").toString())
+                                    LabelLine(p,"Chưa phân công",a.optInt("unassigned").toString())
+                                    LabelLine(p,"Lịch chung",a.optInt("shared").toString())
+                                    R93ReportReader.rows(a.getJSONArray("rows")).forEach{s->
+                                        Text(s.optString("name"),fontWeight=FontWeight.SemiBold,color=p.ink)
+                                        Text("Được giao "+s.optInt("assigned")+" · Hoàn thành "+s.optInt("completed")+" · Còn lại "+s.optInt("remaining"),fontSize=12.sp,color=p.secondary)
+                                        HorizontalDivider(color=p.border)
+                                    }
+                                    Text("Một lịch chung có thể được tính cho nhiều nhân viên; không phải năng suất cá nhân.",fontSize=12.sp,color=p.secondary)
+                                }
                             }
                         }
                     }
@@ -3125,6 +3162,11 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+        }
+        attendanceEntry?.let{entry->
+            R93AttendanceEditor(api,p,lifecycle,r93Session,entry,
+                {authenticated&&!staffAccount&&!reportBusy&&reportError.isBlank()&&r93FullReport===entry},
+                {attendanceEntry=null},{reportRefresh++;reloadDay()},::openLogin)
         }
     }
 
@@ -3283,7 +3325,7 @@ class MainActivity : ComponentActivity() {
                 confirmClear=false;busy=true
                 scope.launch{
                     try{
-                        withContext(Dispatchers.IO){HNVerifiedCache.clear()}
+                        withContext(Dispatchers.IO){R93SmartReads.clear();HNVerifiedCache.clear()}
                         if(authenticated&&r93Session==session){refresh++;message="Đã dọn bộ nhớ đệm. Dữ liệu máy chủ không bị xóa."}
                     }finally{busy=false}
                 }
@@ -4284,6 +4326,9 @@ class MainActivity : ComponentActivity() {
                         Text("Kiểm tra kết nối ngay")
                     }
                 }
+            }
+            item {
+                SettingsGroup(p,"Marketing"){ SettingsLink(p,"Smart Marketing",Icons.Default.Campaign){screen="marketing"} }
             }
             item {
                 SettingsGroup(p,"Nhân viên & báo cáo"){

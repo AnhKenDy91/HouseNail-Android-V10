@@ -66,11 +66,11 @@ internal fun R93AvailabilityScreen(api:ApiClient,p:MainActivity.Palette,lifecycl
     var clock by remember { mutableStateOf(System.currentTimeMillis()) }
     val today=LocalDate.now(R93ParityPolicy.salonZone)
     val context=LocalContext.current
-    val online by produceState(initialValue=false,context){
+    var online by remember(context){mutableStateOf(false)}
+    LaunchedEffect(context){
         val manager=context.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
         while(true){
-            val network=manager?.activeNetwork
-            value=manager?.getNetworkCapabilities(network)?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)==true
+            online=manager?.getNetworkCapabilities(manager.activeNetwork)?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)==true
             delay(1000)
         }
     }
@@ -80,7 +80,7 @@ internal fun R93AvailabilityScreen(api:ApiClient,p:MainActivity.Palette,lifecycl
         try {
             config=withContext(Dispatchers.IO){
                 val scope=api.verifiedSessionScope()
-                val value=api.call("adminBookingConfig",JSONArray())
+                val value=R93SmartReads.catalog(api)
                 val all=rows(value.getJSONArray("services"))
                 require(all.size<=100 && all.all{it.optString("id").isNotBlank() && it.optInt("minutes") in 5..720} &&
                     all.map{it.optString("id")}.toSet().size==all.size)

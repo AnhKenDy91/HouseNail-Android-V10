@@ -25,11 +25,24 @@ The IPA is not converted into an APK. Android remains native Kotlin/Compose, usi
 - R93 report bundle reads reuse an exact server-confirmed snapshot version in RAM, limited to three reports and the current verified account/credential epoch.
 - Weekly availability now checks the selected day first, tracks the age and failure of each day independently, and disables booking from expired or offline results. The editor still revalidates the selection.
 
+## Native Smart Marketing update
+- Owner-only campaign list and composer use the iOS R93 status v2, localized-copy, audience, draft, preview, publication and cancellation contracts. Public-only and push publication are explicit and use the exact preview token and count. Never automatically publish or retry an uncertain write.
+- Requires live staging verification of consent, expiration, draft recovery, publication receipts, localization, and UI parity. No real campaign has been sent during implementation.
+
+## SmartSync v1 row-delta update
+- Calendar, member pages and booking editor catalog opt in to R93 smartSync known tags. Strict merge rules validate order, unique identifiers and page metadata; malformed delta falls back once to full authenticated read. Old backend full responses remain supported.
+- Exact tags are bounded in RAM and reset on sign-out/cache clear. Durable row-tag persistence and offline display grants remain separate verification gates.
+
+## Owner assignment and actual-attendance update
+- Native owner-only assignment editor reads the real roster and booking revision, enforces group limit and active staff, checks the exact receipt and rereads the assigned staff. Never retries an uncertain write.
+- Full report includes accounting and assignment metrics and permits actual-attendance confirmation with booking version, completedAt, expectedRevision, and requestId. A result always requires a report refresh before another write. No change to loyalty points is inferred.
+- Corrected the availability connectivity-state lint failure without suppressing lint.
+
 ## Release blockers / remaining parity work
-- Full smartSync row-delta integration, offline display grants, durable report snapshot persistence and complete lifecycle/session invalidation equivalence. Native encrypted conditional cache and storage controls now implemented; still require device verification.
-- Durable write journal/idempotency/reconciliation, permission refresh, staff assignments and actual people editing parity, all booking mutation/error paths.
+- Durable SmartSync row-tag persistence, offline display grants, durable report snapshot persistence and complete lifecycle/session invalidation equivalence. Native encrypted conditional cache and storage controls now implemented; still require device verification.
+- Durable write journal/idempotency/reconciliation, permission refresh, assignment/actual attendance real-device and staging verification, all booking mutation/error paths.
 - Member detail/card visual and workflow parity (including account-linking and paper-card lifecycle), photo/camera device verification, scanner variants in paper-link flow, and exact member/QR visual and interaction parity.
-- Notification inbox and FCM routing/suppression, owner Smart Marketing, settings pages and every iOS destination; full staff and owner report layouts, charts/export/reconciliation.
+- Notification inbox and FCM routing/suppression, Smart Marketing staging and exact UI verification, settings pages and every iOS destination; full staff and owner report layouts, charts/export/reconciliation.
 - Side-by-side screenshots, accessibility/typography/theme comparison and native device functional regression for both roles. OS-native permission dialogs and system chrome may differ.
 - Shared backend R93 availability and verified staging test data; never treat an unavailable endpoint as a zero statistic.
 - Successful Android lint, unit tests and build, then release signature continuity and versionCode verification against actual distributed Android app.
