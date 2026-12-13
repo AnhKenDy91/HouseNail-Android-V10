@@ -782,6 +782,13 @@ class MainActivity : ComponentActivity() {
         val p = palette(themeName)
         val dark = themeName == "obsidian"
 
+        // A security operation may invalidate the native credential while its screen is gone.
+        LaunchedEffect(authenticated,r93Session) {
+            while(authenticated){
+                if(!HNNativeSession.hasVerifiedIdentity()) { openLogin(); break }
+                delay(500L)
+            }
+        }
         SideEffect {
             window.statusBarColor = p.paper.toArgbCompat()
             window.navigationBarColor = p.surface.toArgbCompat()
@@ -818,6 +825,8 @@ class MainActivity : ComponentActivity() {
                         val tabState = rememberSaveableStateHolder()
                         Box(Modifier.padding(pad).fillMaxSize()) {
                             when {
+                                screen == "password" -> R93PasswordScreen(api,p,r93Session,lifecycle,::openLogin)
+                                screen == "sessions" -> R93SessionsScreen(api,p,r93Session,lifecycle,::openLogin)
                                 screen == "inbox" -> R93InboxScreen(api,p,r93Session,lifecycle,::openLogin){row->
                                     if(authenticated&&deviceUnlocked){
                                         val day=runCatching{LocalDate.parse(row.optString("date"))}.getOrNull()
@@ -872,6 +881,7 @@ class MainActivity : ComponentActivity() {
                                 staffAccount && screen == "staff-account" -> R93StaffAccount(p)
                                 !staffAccount && screen == "reports" -> Reports(p)
                                 !staffAccount && screen == "insights" -> Insights(p)
+                                !staffAccount && screen == "system-health" -> R93HealthScreen(api,p,r93Session,lifecycle,::openLogin)
                                 screen == "diagnostics" -> Diagnostics(p)
                                 screen == "sync" -> SyncCenter(p)
                                 tab == 0 -> tabState.SaveableStateProvider(0) { Dashboard(p) }
@@ -947,8 +957,11 @@ class MainActivity : ComponentActivity() {
             screen == "reports" -> if(reportSelected==null)"Báo cáo tuần · tháng · năm" else reportSelected!!
             screen == "insights" -> if(insightSelected==null)"Khách hàng 360°" else insightSelected!!
             screen == "diagnostics" -> "Chẩn đoán kết nối"
+            screen == "system-health" -> "Sức khỏe hệ thống"
             screen == "sync" -> "Bộ nhớ & đồng bộ"
             screen == "inbox" -> "Thông báo"
+            screen == "password" -> "Đổi mật khẩu"
+            screen == "sessions" -> "Phiên đăng nhập"
             screen == "marketing" -> "Smart Marketing"
             screen == "staff-management" -> "Quản lý nhân viên"
             screen == "booking-hub" -> "Quản lý website & lịch"
@@ -1187,6 +1200,8 @@ class MainActivity : ComponentActivity() {
                 }
             }}
             item {SettingsGroup(p,"Bảo mật & tài khoản"){
+                SettingsLink(p,"Đổi mật khẩu",Icons.Default.Lock){screen="password"}
+                SettingsLink(p,"Phiên đăng nhập",Icons.Default.Devices){screen="sessions"}
                 Row(verticalAlignment=Alignment.CenterVertically){Text("Khóa ứng dụng",modifier=Modifier.weight(1f));Switch(lockEnabled,::setDeviceLock)}
                 TextButton(onClick={confirm=true}){Text("Đăng xuất")}
             }}
@@ -4492,6 +4507,9 @@ class MainActivity : ComponentActivity() {
             }
             item {
                 SettingsGroup(p, "Bảo mật & tài khoản"){
+                    SettingsLink(p,"Sức khỏe hệ thống",Icons.Default.HealthAndSafety){screen="system-health"}
+                    SettingsLink(p,"Đổi mật khẩu",Icons.Default.Lock){screen="password"}
+                    SettingsLink(p,"Phiên đăng nhập",Icons.Default.Devices){screen="sessions"}
                     LabelLine(p,"Máy chủ","housenail.sk")
                     LabelLine(p,"Múi giờ","Europe/Bratislava")
                     Text("Lịch hẹn, khách hàng và thẻ dùng chung dữ liệu với website. Các thay đổi chỉ được lưu khi máy chủ xác nhận.",

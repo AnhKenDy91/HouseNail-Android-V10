@@ -83,6 +83,10 @@ final class HNNativeSession {
         if (!isCurrent(request)) throw new Exception("Phiên đăng nhập đã thay đổi.");
         if (isCurrentCookie(request) && valid(value) && !Objects.equals(token, value)) persist(value);
     }
+    static synchronized Ticket detachIfCurrent(Ticket expected){
+        if(!isCurrent(expected))return null;
+        return detachForLogout();
+    }
     static synchronized Ticket detachForLogout() {
         Ticket prior = valid(token) ? new Ticket(epoch, "__Host-HNAdmin=" + token) : null;
         invalidate();

@@ -53,6 +53,15 @@ The IPA is not converted into an APK. Android remains native Kotlin/Compose, usi
 - The iOS `adminPushInbox` uses an APNs token and environment. Android's FCM registration contract does not establish an equivalent authoritative inbox endpoint. Do not send an FCM token to the APNs inbox or invent a backend API. The Android UI explicitly labels its history as device-local; server inbox/member-card creation events, move/cancel polling without FCM, and device-specific badge behavior remain unverified/incomplete.
 - CI run 49073668032 succeeded (encrypted snapshots and offline reader). The later manual-visit and inbox commits require their own successful builds.
 
+## Manager account security
+- Native password change for owner and staff uses the existing iOS currentPassword/newPassword proof contract, validated account identity, server cooldown, immediate credential detachment after success/uncertainty, and explicit reauthentication. No passwords are saved or logged.
+- Active-session list and explicit revocation of other sessions follow the R45 server response schema; invalid/missing responses fail closed. No live password or session changes performed during implementation.
+- The manual-visit commit 5e127e59 passed its QA workflow (49073811882). The inbox and account-security commits still require their own successful CI/device checks.
+
+## Owner-only system health and integrity
+- Native diagnostics implement the iOS R92 `adminSystemHealth` and `adminIntegrityAudit` contracts with verified owner scope, strict schema checking, explicit unavailable metrics and no data repair or mutation. Device/staging verification is required.
+- Password entry blocks screenshots while open; native credential invalidation forces reauthentication even if a user leaves the password screen before the response arrives.
+
 ## Release blockers / remaining parity work
 - Offline history/detail coverage, offline grant/UI lifecycle and durable SmartSync/report storage real-device verification. Native encrypted conditional cache and storage controls now implemented; still require device verification.
 - Other mutation reconciliation, manual-visit journal/receipt staging verification, permission refresh, assignment/actual attendance real-device and staging verification, all booking mutation/error paths.

@@ -69,6 +69,10 @@ final class ApiClient {
         HNVerifiedCache.clear();
         R93LocalStore.invalidateGrant();
         R93LocalStore.clearData();
+        return revokeDetached(ticket);
+    }
+
+    private boolean revokeDetached(HNNativeSession.Ticket ticket){
         if (ticket == null) return false;
         HttpURLConnection conn = null;
         try {
@@ -157,6 +161,62 @@ final class ApiClient {
         throw new Exception("Dữ liệu API không phải danh sách.");
     }
 
+    private static long passwordRetryUntil=0L;
+    static synchronized int passwordRetryRemaining(){
+        long left=passwordRetryUntil-android.os.SystemClock.elapsedRealtime();
+        return (int)Math.max(0,Math.min(900,(left+999)/1000));
+    }
+    private static synchronized void passwordCooldown(int seconds){
+        passwordRetryUntil=Math.max(passwordRetryUntil,android.os.SystemClock.elapsedRealtime()+seconds*1000L);
+    }
+    static class WrongPasswordException extends Exception {
+        WrongPasswordException(){super("Mật khẩu hiện tại không đúng.");}
+    }
+    static class PasswordUncertainException extends Exception {
+        PasswordUncertainException(){super("Chưa xác nhận được kết quả đổi mật khẩu. Hãy đăng nhập lại; không tự gửi lại yêu cầu.");}
+    }
+
+    JSONObject sessionManagement(HNNativeSession.Ticket expected,String action,JSONObject fields)throws Exception{
+        if(expected==null||!Arrays.asList("listSessions","revokeSession","revokeOtherSessions").contains(action))
+            throw new IllegalArgumentException("Invalid session action");
+        ensureCurrent(expected,200);
+        JSONObject data=fields==null?new JSONObject():new JSONObject(fields.toString());
+        if("revokeSession".equals(action)&&!data.optString("sessionId").matches("[a-f0-9]{64}"))
+            throw new IllegalArgumentException("Invalid session ID");
+        HNNativeSession.Ticket ticket=HNNativeSession.current();
+        ensureCurrent(expected,200);
+        return authAction(action,data,ticket);
+    }
+
+    void changeOwnPassword(HNNativeSession.Ticket expected,String current,String next)throws Exception{
+        if(expected==null||current.isEmpty()||current.equals(next)||next.codePointCount(0,next.length())<12||next.codePointCount(0,next.length())>128)
+            throw new IllegalArgumentException("Mật khẩu mới cần từ 12–128 ký tự và khác mật khẩu hiện tại.");
+        if(passwordRetryRemaining()>0)throw new RateLimitException(passwordRetryRemaining());
+        ensureCurrent(expected,200);
+        String identity=verifiedSessionScope();
+        ensureCurrent(expected,200);
+        String[] parts=identity.split("\\n",2);
+        if(parts.length!=2)throw new AuthException();
+        JSONObject fields=new JSONObject().put("currentPassword",makePasswordProof(parts[1],current))
+            .put("newPassword",makePasswordProof(parts[1],next));
+        HNNativeSession.Ticket ticket=HNNativeSession.current();
+        ensureCurrent(expected,200);
+        try{
+            JSONObject response=authAction("changePassword",fields,ticket);
+            if(!parts[0].equals(response.opt("role"))||!parts[1].equals(response.optString("email").toLowerCase(Locale.ROOT)))
+                throw new PasswordUncertainException();
+            // Always detach immediately, including the older server's replacement credential.
+            HNNativeSession.Ticket detached=HNNativeSession.detachIfCurrent(expected);
+            if(detached==null)throw new PasswordUncertainException();
+            if(!Boolean.TRUE.equals(response.opt("requiresLogin"))) revokeDetached(detached);
+        }catch(WrongPasswordException|RateLimitException e){throw e;}
+        catch(AuthException e){throw e;}
+        catch(Exception e){
+            HNNativeSession.detachIfCurrent(expected);
+            throw new PasswordUncertainException();
+        }
+    }
+
     JSONObject staffAuthAction(String action, JSONObject fields) throws Exception {
         if (!Arrays.asList("staffList","staffAudit","staffActivity","staffCreate","staffSetDisabled","staffResetPassword").contains(action))
             throw new IllegalArgumentException("Unsupported staff action");
@@ -167,9 +227,21 @@ final class ApiClient {
         HttpURLConnection conn=open(AUTH);
         try {
             conn.setRequestProperty("Cookie",ticket.cookie);
-            payload.put("action",action); write(conn,payload);
+            payload.put("action",action); ensureCurrent(ticket,200); write(conn,payload);
             int code=conn.getResponseCode();
             ensureCurrent(ticket,code);
+            if("changePassword".equals(action)&&code==429){
+                int seconds=0;
+                try{seconds=new JSONObject(readAll(conn.getErrorStream())).optInt("retryAfterSeconds",0);}catch(Exception ignored){}
+                if(seconds<1||seconds>900){try{seconds=Integer.parseInt(conn.getHeaderField("Retry-After"));}catch(Exception ignored){seconds=0;}}
+                if(seconds<1||seconds>900)seconds=900;
+                passwordCooldown(seconds);throw new RateLimitException(seconds);
+            }
+            if("changePassword".equals(action)&&code==401){
+                JSONObject body=null;
+                try{requireJson(conn);body=new JSONObject(readAll(conn.getErrorStream()));}catch(Exception ignored){}
+                if(body!=null&&("CREDENTIALS".equals(body.optString("code"))||"Mật khẩu hiện tại không đúng.".equals(body.optString("error"))))throw new WrongPasswordException();
+            }
             if(code==403)throw new Exception("Tài khoản không có quyền thực hiện yêu cầu này.");
             if(isAuthCode(code))throw new AuthException();
             requireJson(conn);
