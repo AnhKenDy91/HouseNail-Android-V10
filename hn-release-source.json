@@ -1,11 +1,11 @@
 {
-  "release": "R106-unified-system-final",
+  "release": "R107-professional-smart-core",
   "component": "manager-android",
   "repository": "AnhKenDy91/HouseNail-Android-V10",
   "branch": "integration/android-150-r93-parity-qa",
-  "baseCommit": "50793c51fc1339e85d4a2725f9f2066107124817",
-  "version": "21.10.152-qa",
-  "versionCode": 152,
+  "baseCommit": "160ed45c9e5edb1c139eedf65346f4432a5c2895",
+  "version": "21.10.153-qa",
+  "versionCode": 153,
   "versionFile": "app/build.gradle.kts",
   "requiredFiles": [
     "app/src/main/java/sk/housenail/manager/R102LiveSync.kt",
@@ -19,7 +19,8 @@
     "app/src/test/java/sk/housenail/manager/R106HealthPolicyTest.kt",
     "codemagic.yaml",
     ".github/workflows/build-apk.yml",
-    ".github/workflows/qa-full-audit-android.yml"
+    ".github/workflows/qa-full-audit-android.yml",
+    "app/src/test/java/sk/housenail/manager/R107MaintenanceTest.kt"
   ],
-  "releaseStatus": "QA only; manual build; device/provider QA pending"
+  "releaseStatus": "QA only; manual Codemagic build and cross-platform QA required"
 }

@@ -57,6 +57,14 @@ internal object R93HealthPolicy {
         else->"Chưa xác minh"
     }
     internal fun databaseText(value:String?):String=if(value=="read-confirmed")"Đã đọc dữ liệu" else "Chưa xác minh"
+    internal fun maintenanceText(state:String?,lastSuccessAt:String?):String{
+        if(lastSuccessAt==null||runCatching{Instant.parse(lastSuccessAt)}.isFailure)return "Chưa xác minh"
+        return when(state){
+            "recent"->"Có lần chạy gần đây"
+            "stale"->"Cần kiểm tra lịch chạy"
+            else->"Chưa xác minh"
+        }
+    }
     private fun number(value:Int?)=value?.toString()?:"Chưa xác minh"
     private fun time(value:String?):String{
         if(value==null)return "Chưa xác minh"
@@ -80,6 +88,8 @@ internal object R93HealthPolicy {
         val window=metrics.integer("windowMinutes")
         val diagnostics=j.optJSONObject("systemDiagnostics")?.takeIf{it.opt("protocol")==1}
         fun diagnostic(key:String):String?=diagnostics?.opt(key) as? String
+        val maintenance=diagnostics?.optJSONObject("maintenance")
+        val lastMaintenance=maintenance?.opt("lastSuccessAt") as? String
         return Health(checked,listOf(
             Section("Máy chủ và dữ liệu",listOf(
                 "Backend" to build,"Phiên bản dữ liệu" to ready(perf.flag("versionReady")),
@@ -95,6 +105,10 @@ internal object R93HealthPolicy {
                 "Marketing Android" to configurationText(diagnostic("marketingFCM")),
                 "Nhận push trên thiết bị" to "Chưa xác minh"),
                 "Đã cấu hình không chứng minh kết nối hoặc thiết bị đã nhận push."),
+            Section("Bảo trì tự động",listOf(
+                "Lịch chạy" to maintenanceText(maintenance?.opt("state") as? String,lastMaintenance),
+                "Lần thành công gần nhất" to time(lastMaintenance)),
+                "Theo kết quả kiểm tra gần nhất; không chứng minh mọi thông báo đã được giao."),
             Section("Thông báo",listOf(
                 "Chờ xử lý" to number(queue?.integer("pending")),"Đến hạn" to number(queue?.integer("due")),
                 "Lỗi" to number(queue?.integer("failed")),"Chưa rõ kết quả" to number(queue?.integer("uncertain")),
