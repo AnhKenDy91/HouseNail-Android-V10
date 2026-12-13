@@ -71,6 +71,7 @@ internal class R93ReportReader(private val api: ApiClient) {
             .put("bookings",value.bookings.size).put("completed",value.bookings.count{category(it)=="Hoàn thành"})
             .put("direct",value.visits.count{it.optString("source")!="booking"})
         R93LocalStore.saveDisplay(credential,diskGeneration,"report:latest",metrics)
+        R93LocalStore.saveDisplay(credential,diskGeneration,key,metrics)
         return value
     }
     fun previous(range: R93ParityPolicy.Range): Int {

@@ -26,8 +26,12 @@ import java.time.format.DateTimeFormatter
 internal fun R93OfflineScreen(p:MainActivity.Palette,grant:R93LocalStore.Grant,onLock:()->Unit,onReconnect:()->Unit) {
     var section by remember(grant){mutableStateOf("Lịch")}
     var day by remember(grant){mutableStateOf(LocalDate.now(R93ParityPolicy.salonZone))}
-    var data by remember(grant,section,day){mutableStateOf<JSONObject?>(null)}
-    var loaded by remember(grant,section,day){mutableStateOf(false)}
+    var memberPage by remember(grant){mutableIntStateOf(1)}
+    var period by remember(grant){mutableStateOf("Gần nhất")}
+    var reportAnchor by remember(grant){mutableStateOf(LocalDate.now(R93ParityPolicy.salonZone))}
+    val reportRange=if(period=="Gần nhất")null else R93ParityPolicy.range(period,reportAnchor)
+    var data by remember(grant,section,day,memberPage,period,reportRange){mutableStateOf<JSONObject?>(null)}
+    var loaded by remember(grant,section,day,memberPage,period,reportRange){mutableStateOf(false)}
     var active by remember(grant){mutableStateOf(true)}
     var query by remember(grant,section){mutableStateOf("")}
     val stamp=DateTimeFormatter.ofPattern("dd/MM/yyyy · HH:mm").withZone(R93ParityPolicy.salonZone)
@@ -39,9 +43,16 @@ internal fun R93OfflineScreen(p:MainActivity.Palette,grant:R93LocalStore.Grant,o
             delay(1000)
         }
     }
-    LaunchedEffect(grant,section,day){
-        val slot=when(section){"Lịch"->"calendar:"+day;"Khách"->"members";else->"report:latest"}
-        data=withContext(Dispatchers.IO){R93LocalStore.display(grant,slot)}
+    LaunchedEffect(grant,section,day,memberPage,period,reportRange){
+        val prefix=if(grant.staff())"staff-report" else "report"
+        val slot=when(section){
+            "Lịch"->"calendar:"+day
+            "Khách"->"members:"+memberPage
+            else->reportRange?.let{"$prefix:${it.from}:${it.to}"}?:"$prefix:latest"
+        }
+        data=withContext(Dispatchers.IO){
+            R93LocalStore.display(grant,slot)?:if(section=="Khách"&&memberPage==1)R93LocalStore.display(grant,"members")else null
+        }
         loaded=true
     }
     val value=data?.optJSONObject("value")
@@ -58,7 +69,7 @@ internal fun R93OfflineScreen(p:MainActivity.Palette,grant:R93LocalStore.Grant,o
             Button(onClick=onReconnect,modifier=Modifier.weight(1f)){Text("Kết nối lại")}
         }
         Row(horizontalArrangement=Arrangement.spacedBy(5.dp)){
-            (if(grant.staff())listOf("Lịch","Khách")else listOf("Lịch","Khách","Báo cáo")).forEach{s->
+            listOf("Lịch","Khách","Báo cáo").forEach{s->
                 FilterChip(selected=section==s,onClick={section=s;query=""},label={Text(s)},modifier=Modifier.weight(1f))
             }
         }
@@ -69,18 +80,43 @@ internal fun R93OfflineScreen(p:MainActivity.Palette,grant:R93LocalStore.Grant,o
                 TextButton(onClick={day=day.plusDays(1)}){Text("Sau")}
             }
         }
+        if(section=="Khách"){
+            Row(verticalAlignment=Alignment.CenterVertically){
+                TextButton(onClick={memberPage--;query=""},enabled=memberPage>1){Text("Trước")}
+                Text("Trang "+memberPage,Modifier.weight(1f),fontWeight=FontWeight.SemiBold,color=p.ink)
+                val size=value?.optInt("pageSize",0)?:0
+                val total=value?.optInt("total",0)?:0
+                TextButton(onClick={memberPage++;query=""},enabled=memberPage<100&&size>0&&memberPage.toLong()*size<total){Text("Sau")}
+            }
+        }
+        if(section=="Báo cáo"){
+            Row(horizontalArrangement=Arrangement.spacedBy(4.dp)){
+                (listOf("Gần nhất","Ngày","Tuần","Tháng")+(if(grant.staff())emptyList()else listOf("Năm"))).forEach{s->
+                    FilterChip(selected=period==s,onClick={period=s},label={Text(s,fontSize=10.sp)},modifier=Modifier.weight(1f))
+                }
+            }
+            reportRange?.let{range->
+                Row(verticalAlignment=Alignment.CenterVertically){
+                    TextButton(onClick={reportAnchor=R93ParityPolicy.shift(period,reportAnchor,-1)}){Text("Trước")}
+                    Text(range.from.format(dayFormat)+" – "+range.to.format(dayFormat),Modifier.weight(1f),fontSize=12.sp,color=p.ink)
+                    TextButton(onClick={reportAnchor=R93ParityPolicy.shift(period,reportAnchor,1)}){Text("Sau")}
+                }
+            }
+        }
         if(!loaded)LinearProgressIndicator(Modifier.fillMaxWidth())
         if(loaded&&value==null)Text("Chưa có dữ liệu đã lưu cho mục này.",color=p.secondary)
         data?.let{record->Text("Đã lưu "+stamp.format(Instant.ofEpochMilli(record.getLong("at"))),color=p.secondary,fontSize=12.sp)}
         if(section=="Báo cáo"&&value!=null){
             Text("Kỳ "+value.optString("from")+" – "+value.optString("to"),color=p.ink)
-            listOf("Lượt phục vụ" to "visits","Tổng lịch" to "bookings","Hoàn thành" to "completed","Đến trực tiếp" to "direct").forEach{(label,key)->
+            val metrics=if(grant.staff())listOf("Tổng lịch" to "bookings","Hoàn thành" to "completed","Còn lại" to "remaining","Đã hủy" to "cancelled","Cần kiểm tra" to "review")
+                else listOf("Lượt phục vụ" to "visits","Tổng lịch" to "bookings","Hoàn thành" to "completed","Đến trực tiếp" to "direct")
+            metrics.forEach{(label,key)->
                 Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.surface).padding(14.dp),verticalAlignment=Alignment.CenterVertically){
-                    Text(label,Modifier.weight(1f),color=p.ink);Text(value.optInt(key).toString(),color=p.accent,fontWeight=FontWeight.Bold,fontSize=21.sp)
+                    Text(label,Modifier.weight(1f),color=p.ink);Text(if(value.has(key))value.optInt(key).toString() else "—",color=p.accent,fontWeight=FontWeight.Bold,fontSize=21.sp)
                 }
             }
         }else if(section!="Báo cáo"&&value!=null){
-            if(section=="Khách")Text("Trang đã lưu: ${rows.size} / ${value.optInt("total")} thẻ. Không phải toàn bộ danh sách.",fontSize=12.sp,color=p.secondary)
+            if(section=="Khách")Text("Trang ${memberPage} đã lưu: ${rows.size} mục · tổng danh sách lúc xác nhận: ${value.optInt("total")}.",fontSize=12.sp,color=p.secondary)
             OutlinedTextField(query,{query=it},label={Text("Tìm trong dữ liệu đã lưu")},singleLine=true,modifier=Modifier.fillMaxWidth())
             LazyColumn(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(8.dp)){
                 if(visible.isEmpty())item{Text("Không có mục phù hợp trong bản đã lưu.",color=p.secondary)}
@@ -94,6 +130,8 @@ internal fun R93OfflineScreen(p:MainActivity.Palette,grant:R93LocalStore.Grant,o
                             val points=row.optInt("points",-1)
                             val visits=row.optInt("totalVisits",-1)
                             Text("Điểm: "+(if(points<0)"—" else points.toString())+" · Lượt: "+(if(visits<0)"—" else visits.toString()),color=p.secondary,fontSize=12.sp)
+                            val status=row.optString("lockStatus")
+                            if(status.isNotBlank())Text(if(status=="locked")"Thẻ đã khóa" else if(status=="active")"Thẻ hoạt động" else "Trạng thái chưa xác định",color=p.secondary,fontSize=11.sp)
                         }
                     }
                 }

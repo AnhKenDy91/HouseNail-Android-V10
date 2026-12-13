@@ -57,51 +57,93 @@ internal fun R93AvailabilityScreen(api:ApiClient,p:MainActivity.Palette,lifecycl
         minOf(5,c.optInt("capacity",1),c.optInt("maxGroupSize",1)).coerceAtLeast(1) else 1}?:1
     val currentService=services.firstOrNull{it.optString("id")==service}
     val serviceMinutes=currentService?.optInt("minutes")?:0
-    data class DayResult(val slots:List<String>,val at:Long)
-    var verified by remember(session,week,service,guests,generation){mutableStateOf<Map<LocalDate,DayResult>>(emptyMap())}
-    var failures by remember(session,week,service,guests,generation){mutableStateOf<Set<LocalDate>>(emptySet())}
-    var selected by remember(session,day,service,guests,generation){mutableStateOf("")}
-    var error by remember(session,week,service,guests,generation){mutableStateOf<String?>(null)}
-    var busy by remember(session,week,service,guests,generation){mutableStateOf(false)}
-    var clock by remember { mutableStateOf(System.currentTimeMillis()) }
+    data class DayResult(val slots:List<String>,val at:Long,val epoch:Long,val request:Int)
+    var verified by remember(session,week,service,guests){mutableStateOf<Map<LocalDate,DayResult>>(emptyMap())}
+    var failures by remember(session,week,service,guests){mutableStateOf<Set<LocalDate>>(emptySet())}
+    var selected by remember(session,day,service,guests){mutableStateOf("")}
+    var error by remember(session,week,service,guests){mutableStateOf<String?>(null)}
+    var busy by remember(session,week,service,guests){mutableStateOf(false)}
+    var clock by remember(session){mutableLongStateOf(android.os.SystemClock.elapsedRealtime())}
     val today=LocalDate.now(R93ParityPolicy.salonZone)
     val context=LocalContext.current
-    var online by remember(context){mutableStateOf(false)}
-    LaunchedEffect(context){
-        val manager=context.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
-        while(true){
-            online=manager?.getNetworkCapabilities(manager.activeNetwork)?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)==true
-            delay(1000)
+    val manager=remember(context){context.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager}
+    fun validatedNetwork():android.net.Network? {
+        val m=manager?:return null
+        val n=m.activeNetwork?:return null
+        return n.takeIf{m.getNetworkCapabilities(it)?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)==true}
+    }
+    var network by remember(session){mutableStateOf<android.net.Network?>(null)}
+    var epoch by remember(session){mutableLongStateOf(0L)}
+    var configEpoch by remember(session){mutableLongStateOf(-1L)}
+    var configRequest by remember(session){mutableIntStateOf(-1)}
+    var configAt by remember(session){mutableLongStateOf(-1L)}
+    var configTicket by remember(session){mutableStateOf<HNNativeSession.Ticket?>(null)}
+    val online=network!=null
+    LaunchedEffect(session,manager){
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED){
+            try{
+                while(true){
+                    val next=validatedNetwork()
+                    if(next!=network){network=next;epoch++;configEpoch=-1L;configTicket=null}
+                    clock=android.os.SystemClock.elapsedRealtime()
+                    delay(1000)
+                }
+            }finally{network=null;epoch++;configEpoch=-1L;configTicket=null}
         }
     }
-    LaunchedEffect(session,generation,online) {
-        configBusy=true;configError=null;config=null
-        if(!online){configBusy=false;configError="Đang ngoại tuyến. Cần kết nối để xác minh giờ trống.";return@LaunchedEffect}
-        try {
-            config=withContext(Dispatchers.IO){
-                val scope=api.verifiedSessionScope()
-                val value=R93SmartReads.catalog(api)
-                val all=rows(value.getJSONArray("services"))
-                require(all.size<=100 && all.all{it.optString("id").isNotBlank() && it.optInt("minutes") in 5..720} &&
-                    all.map{it.optString("id")}.toSet().size==all.size)
-                check(api.verifiedSessionScope()==scope)
-                value
-            }
-        } catch(e:CancellationException){throw e}
-        catch(e:ApiClient.AuthException){onLogin()}
-        catch(_:Exception){configError="Chưa tải được cấu hình dịch vụ."}
-        finally{configBusy=false}
+    LaunchedEffect(session,generation,epoch) {
+        val expectedNetwork=network
+        val expectedEpoch=epoch
+        configEpoch=-1L;configTicket=null
+        if(expectedNetwork==null){configBusy=false;configError="Đang ngoại tuyến. Cần kết nối để xác minh giờ trống.";return@LaunchedEffect}
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED){
+            try{
+                while(true){
+                    configBusy=true
+                    try{
+                        val (ticket,value)=withContext(Dispatchers.IO){
+                            val credential=HNNativeSession.current()
+                            val scope=api.verifiedSessionScope()
+                            check(HNNativeSession.isCurrent(credential))
+                            val response=R93SmartReads.catalog(api)
+                            val all=rows(response.getJSONArray("services"))
+                            require(all.size<=100 && all.all{it.optString("id").isNotBlank() && it.optInt("minutes") in 5..720} &&
+                                all.map{it.optString("id")}.toSet().size==all.size)
+                            check(HNNativeSession.isCurrent(credential)&&api.verifiedSessionScope()==scope&&HNNativeSession.isCurrent(credential))
+                            credential to response
+                        }
+                        if(epoch==expectedEpoch&&validatedNetwork()==expectedNetwork&&HNNativeSession.isCurrent(ticket)){
+                            if(config?.toString()!=value.toString()){config=value;verified=emptyMap();failures=emptySet()}
+                            configEpoch=expectedEpoch;configRequest=generation;configAt=android.os.SystemClock.elapsedRealtime();configTicket=ticket;configError=null
+                        }
+                    }catch(e:CancellationException){throw e}
+                    catch(e:ApiClient.AuthException){config=null;onLogin();return@repeatOnLifecycle}
+                    catch(e:Exception){
+                        configEpoch=-1L;configTicket=null
+                        if(e !is java.io.IOException){config=null;verified=emptyMap();selected=""}
+                        configError="Chưa tải được cấu hình dịch vụ."
+                    }finally{configBusy=false}
+                    delay(if(configError==null)45_000L else 15_000L)
+                }
+            }finally{configEpoch=-1L;configTicket=null;configBusy=false}
+        }
     }
-    LaunchedEffect(session,week,day,service,guests,generation,config,online) {
-        verified=emptyMap();failures=emptySet();error=null;selected=""
-        if(!online||config==null||currentService==null||guests !in 1..limit)return@LaunchedEffect
+    fun configCurrent(now:Long):Boolean = config!=null && configRequest==generation &&
+        HNNativeSession.isCurrent(configTicket) &&
+        R96ReadFreshness.current(network!=null&&validatedNetwork()==network,configEpoch,epoch,configAt,now,90_000L,configError!=null)
+    val configReady=configCurrent(clock)
+    LaunchedEffect(session,week,day,service,guests,generation,config,epoch,configEpoch,configRequest) {
+        val expectedNetwork=network
+        val expectedEpoch=epoch
+        if(expectedNetwork==null||!configCurrent(android.os.SystemClock.elapsedRealtime())||currentService==null||guests !in 1..limit)return@LaunchedEffect
         val days=(listOf(day)+(0L..6L).map{week.plusDays(it)}).distinct().filter{it>=LocalDate.now(R93ParityPolicy.salonZone)}
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED){
             while(true){
-                busy=true;error=null;failures=emptySet()
+                busy=true
                 try {
-                    val identity=withContext(Dispatchers.IO){api.verifiedSessionScope()}
                     val credential=HNNativeSession.current()
+                    val identity=withContext(Dispatchers.IO){api.verifiedSessionScope()}
+                    check(HNNativeSession.isCurrent(credential))
                     for(d in days){
                         if(d<LocalDate.now(R93ParityPolicy.salonZone))continue
                         try{
@@ -109,29 +151,36 @@ internal fun R93AvailabilityScreen(api:ApiClient,p:MainActivity.Palette,lifecycl
                                 check(HNNativeSession.isCurrent(credential))
                                 val args=JSONArray().put(d.toString()).put(service)
                                 if(guests>1)args.put(JSONObject().put("guestCount",guests))
-                                val response=api.callArray("adminAvailability",args)
+                                val response=api.callForSession(credential,"adminAvailability",args).getJSONArray("_value")
                                 val values=(0 until response.length()).map{response.get(it) as? String?:error("Giờ không hợp lệ")}
                                 require(values.all{it.matches(Regex("(?:[01][0-9]|2[0-3]):[0-5][0-9]"))})
-                                check(HNNativeSession.isCurrent(credential)&&api.verifiedSessionScope()==identity)
-                                DayResult(R93ParityPolicy.validSlots(d,values,LocalDateTime.now(R93ParityPolicy.salonZone)),System.currentTimeMillis())
+                                check(HNNativeSession.isCurrent(credential)&&api.verifiedSessionScope()==identity&&HNNativeSession.isCurrent(credential))
+                                DayResult(R93ParityPolicy.validSlots(d,values,LocalDateTime.now(R93ParityPolicy.salonZone)),android.os.SystemClock.elapsedRealtime(),expectedEpoch,generation)
                             }
+                            if(epoch!=expectedEpoch||validatedNetwork()!=expectedNetwork||!HNNativeSession.isCurrent(credential))break
                             verified=verified+(d to result)
+                            failures=failures-d
                             if(d==day&&selected.isNotBlank()&&selected !in result.slots)selected=""
                         }catch(e:CancellationException){throw e}
                         catch(e:ApiClient.AuthException){throw e}
-                        catch(_:Exception){failures=failures+d;verified=verified-d;if(d==day)selected=""}
+                        catch(e:Exception){failures=failures+d;if(e !is java.io.IOException)verified=verified-d}
                     }
+                    error=null
                 } catch(e:CancellationException){throw e}
-                catch(e:ApiClient.AuthException){onLogin();return@repeatOnLifecycle}
-                catch(_:Exception){error="Chưa xác minh được giờ trống. Hãy kiểm tra lại.";verified=emptyMap();selected=""}
+                catch(e:ApiClient.AuthException){verified=emptyMap();onLogin();return@repeatOnLifecycle}
+                catch(e:Exception){error="Chưa xác minh được giờ trống. Hãy kiểm tra lại.";if(e !is java.io.IOException)verified=emptyMap()}
                 finally{busy=false}
-                delay(if(error==null&&failures.isEmpty())45_000L else 15_000L)
+                delay(if(error==null&&failures.isEmpty())30_000L else 15_000L)
             }
         }
     }
-    LaunchedEffect(session){while(true){clock=System.currentTimeMillis();delay(1000)}}
+    fun slotCurrent(d:LocalDate,now:Long):Boolean {
+        val result=verified[d]?:return false
+        return lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)&&configCurrent(now)&&result.request==generation&&d !in failures&&
+            R96ReadFreshness.current(network!=null&&validatedNetwork()==network,result.epoch,epoch,result.at,now,60_000L,error!=null)
+    }
     val slots=verified[day]?.slots?.let{R93ParityPolicy.validSlots(day,it,LocalDateTime.now(R93ParityPolicy.salonZone))}
-    val fresh=online&&verified[day]?.let{clock-it.at in 0L..60_000L}==true&&day !in failures&&error==null&&config!=null
+    val fresh=configReady&&slotCurrent(day,clock)
     LazyColumn(contentPadding=PaddingValues(14.dp),verticalArrangement=Arrangement.spacedBy(14.dp)){
         item {
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
@@ -150,21 +199,21 @@ internal fun R93AvailabilityScreen(api:ApiClient,p:MainActivity.Palette,lifecycl
                 }
                 Row(horizontalArrangement=Arrangement.spacedBy(4.dp)){
                     (0L..6L).forEach{i->
-                        val d=week.plusDays(i);val result=verified[d];val count=result?.slots?.let{R93ParityPolicy.validSlots(d,it,LocalDateTime.now(R93ParityPolicy.salonZone)).size};val checked=result!=null&&online&&clock-result.at in 0L..60_000L&&d !in failures
+                        val d=week.plusDays(i);val result=verified[d];val count=result?.slots?.let{R93ParityPolicy.validSlots(d,it,LocalDateTime.now(R93ParityPolicy.salonZone)).size};val checked=slotCurrent(d,clock)
                         Column(Modifier.weight(1f).clip(RoundedCornerShape(10.dp)).background(if(d==day)p.accent.copy(alpha=.15f) else p.surface)
                             .clickable(enabled=d>=today){day=d;selected=""}.padding(vertical=9.dp),horizontalAlignment=Alignment.CenterHorizontally){
                             Text(d.format(shortDate),fontSize=10.sp,color=p.ink,maxLines=1)
-                            Text(if(count==null||!checked)"—" else if(count==0)"Hết" else count.toString(),fontSize=12.sp,fontWeight=FontWeight.Bold,color=p.accent)
+                            Text(if(count==null)"—" else if(!checked)"~"+count else if(count==0)"Hết" else count.toString(),fontSize=12.sp,fontWeight=FontWeight.Bold,color=if(checked)p.accent else p.secondary)
                         }
                     }
                 }
-                Text("—: chưa kiểm tra · Hết: không còn ca",fontSize=11.sp,color=p.secondary)
+                Text("—: chưa kiểm tra · ~: bản cũ · Hết: không còn ca",fontSize=11.sp,color=p.secondary)
                 TextButton(onClick={week=today;day=today;selected=""}){Text("Hôm nay")}
             }
         }
         item {
             Text("Dịch vụ",color=p.secondary,fontSize=12.sp)
-            if(configBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if(configBusy&&config==null) LinearProgressIndicator(Modifier.fillMaxWidth())
             configError?.let{Text(it,color=MaterialTheme.colorScheme.error)}
             Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)){
                 services.forEach{s->FilterChip(selected=service==s.optString("id"),onClick={service=s.optString("id");selected=""},label={Text(s.optString("vi").ifBlank{s.optString("sk")}+" · "+s.optInt("minutes")+" phút")})}
@@ -176,22 +225,26 @@ internal fun R93AvailabilityScreen(api:ApiClient,p:MainActivity.Palette,lifecycl
             if(guests>limit)Text("Số khách vượt giới hạn. Chọn lại.",color=MaterialTheme.colorScheme.error)
         }
         item {
-            if(busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if(busy&&slots==null) LinearProgressIndicator(Modifier.fillMaxWidth())
             Text(when{!online->"Ngoại tuyến · chưa xác minh giờ trống";service.isBlank()->"Chọn dịch vụ để xem giờ trống";error!=null->error!!;day in failures->"Chưa kiểm tra được ngày này";slots==null||!fresh->"Chưa có kết quả được xác minh";else->"${slots.size} khung giờ trống"},color=p.ink,fontWeight=FontWeight.SemiBold)
             Text("Chỉ hiển thị giờ máy chủ xác nhận; máy chủ kiểm tra lại khi tạo lịch.",fontSize=12.sp,color=p.secondary)
-            if(fresh && slots!=null){
+            if(slots!=null){
+                if(!fresh)Text("Giờ đã xác nhận trước · không thể chọn cho đến khi đồng bộ lại.",fontSize=12.sp,color=p.secondary)
                 slots.chunked(3).forEach{group->
                     Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){
                         group.forEach{time->
                             val end=LocalTime.parse(time).plusMinutes(serviceMinutes.toLong())
-                            FilterChip(selected=selected==time,onClick={selected=time},label={Column{Text(time);Text("đến "+end.format(DateTimeFormatter.ofPattern("HH:mm")),fontSize=10.sp)}},modifier=Modifier.weight(1f))
+                            FilterChip(selected=selected==time,onClick={if(slotCurrent(day,android.os.SystemClock.elapsedRealtime()))selected=time},enabled=fresh,label={Column{Text(time);Text("đến "+end.format(DateTimeFormatter.ofPattern("HH:mm")),fontSize=10.sp)}},modifier=Modifier.weight(1f))
                         }
                         repeat(3-group.size){Spacer(Modifier.weight(1f))}
                     }
                 }
             }
             TextButton(onClick={generation++},enabled=!busy&&!configBusy){Text("Kiểm tra lại")}
-            Button(onClick={if(fresh&&slots?.contains(selected)==true)onBook(day,service,guests,selected,serviceMinutes)},enabled=fresh&&slots?.contains(selected)==true&&selected.isNotBlank(),modifier=Modifier.fillMaxWidth()){Text("Tạo lịch")}
+            Button(onClick={
+                val currentSlots=verified[day]?.slots?.let{R93ParityPolicy.validSlots(day,it,LocalDateTime.now(R93ParityPolicy.salonZone))}
+                if(slotCurrent(day,android.os.SystemClock.elapsedRealtime())&&currentSlots?.contains(selected)==true)onBook(day,service,guests,selected,serviceMinutes)
+            },enabled=fresh&&slots?.contains(selected)==true&&selected.isNotBlank(),modifier=Modifier.fillMaxWidth()){Text("Tạo lịch")}
         }
     }
 }
@@ -248,6 +301,7 @@ internal fun R93StaffWorkReport(api:ApiClient,p:MainActivity.Palette,lifecycle:L
                     try {
                         val (ticket,values)=withContext(Dispatchers.IO){
                             val credential=HNNativeSession.current()
+                            val disk=R93LocalStore.generation()
                             val identity=api.verifiedSessionScope()
                             check(HNNativeSession.isCurrent(credential)&&identity.startsWith("staff\n"))
                             val response=api.callForSession(credential,"adminList",JSONArray().put(range.from.toString()).put(range.to.toString()))
@@ -259,7 +313,15 @@ internal fun R93StaffWorkReport(api:ApiClient,p:MainActivity.Palette,lifecycle:L
                                 R93ReportReader.category(b)
                             }
                             check(HNNativeSession.isCurrent(credential)&&api.verifiedSessionScope()==identity&&HNNativeSession.isCurrent(credential))
-                            credential to map.values.sortedWith(compareBy<JSONObject>{it.optString("date")}.thenBy{it.optString("time")}.thenBy{it.optString("id")})
+                            val sorted=map.values.sortedWith(compareBy<JSONObject>{it.optString("date")}.thenBy{it.optString("time")}.thenBy{it.optString("id")})
+                            val metrics=JSONObject().put("from",range.from.toString()).put("to",range.to.toString())
+                                .put("bookings",sorted.size).put("completed",sorted.count{R96StaffReportPolicy.matches(R93ReportReader.category(it),"Hoàn thành")})
+                                .put("remaining",sorted.count{R96StaffReportPolicy.matches(R93ReportReader.category(it),"Còn lại")})
+                                .put("cancelled",sorted.count{R96StaffReportPolicy.matches(R93ReportReader.category(it),"Đã hủy")})
+                                .put("review",sorted.count{R96StaffReportPolicy.matches(R93ReportReader.category(it),"Cần kiểm tra")})
+                            R93LocalStore.saveDisplay(credential,disk,"staff-report:${range.from}:${range.to}",metrics)
+                            R93LocalStore.saveDisplay(credential,disk,"staff-report:latest",metrics)
+                            credential to sorted
                         }
                         if(epoch!=expectedEpoch||validatedNetwork()!=expectedNetwork||!HNNativeSession.isCurrent(ticket))continue
                         if(report?.map{it.toString()}!=values.map{it.toString()})report=values

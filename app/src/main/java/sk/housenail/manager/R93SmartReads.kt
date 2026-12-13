@@ -125,10 +125,15 @@ internal object R93SmartReads {
                 .put("name",row.optString("name")).put("category",R93ReportReader.category(row))
                 .put("localSnapshotOnly",true)}
             R93LocalStore.saveDisplay(req.credential,req.diskGeneration,"calendar:"+day,JSONObject().put("rows",array(safe)))
-        }else if(action=="adminLoyaltyList"&&args.getInt(0)==1&&args.optString(1).isBlank()){
+        }else if(action=="adminLoyaltyList"&&args.getInt(0) in 1..100&&args.optString(1).isBlank()){
+            val page=args.getInt(0)
             val safe=rows(value.getJSONArray("items")).map{row->JSONObject().put("name",row.optString("name"))
-                .put("points",row.optInt("points",-1)).put("totalVisits",row.optInt("totalVisits",-1))}
-            R93LocalStore.saveDisplay(req.credential,req.diskGeneration,"members",JSONObject().put("rows",array(safe)).put("total",value.getInt("total")))
+                .put("points",row.optInt("points",-1)).put("totalVisits",row.optInt("totalVisits",-1))
+                .put("tier",row.optString("vipTier")).put("lockStatus",row.optString("lockStatus"))}
+            val snapshot=JSONObject().put("rows",array(safe)).put("total",value.getInt("total")).put("page",page)
+                .put("pageSize",value.getInt("pageSize"))
+            R93LocalStore.saveDisplay(req.credential,req.diskGeneration,"members:"+page,snapshot)
+            if(page==1)R93LocalStore.saveDisplay(req.credential,req.diskGeneration,"members",snapshot)
         }
         return value
     }
