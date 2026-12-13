@@ -196,6 +196,17 @@ class MainActivity : ComponentActivity() {
     private var reportRange: Pair<LocalDate, LocalDate>? = null
     private var reportBusy by mutableStateOf(false)
     private var reportError by mutableStateOf("")
+    private var reportConfirmedTicket:HNNativeSession.Ticket?=null
+    private var reportConfirmedEpoch=-1L
+    private var reportConfirmedAt=-1L
+    private var reportConfirmed by mutableStateOf(false)
+    private fun invalidateReportAuthority(){
+        reportConfirmedTicket=null;reportConfirmedAt=-1L;reportConfirmed=false
+    }
+    private fun reportCurrent():Boolean = authenticated&&!staffAccount&&deviceUnlocked&&
+        HNNativeSession.isCurrent(reportConfirmedTicket)&&
+        R96ReadFreshness.current(calendarNetwork!=null&&validatedCalendarNetwork()==calendarNetwork,
+            reportConfirmedEpoch,calendarConnectionEpoch,reportConfirmedAt,android.os.SystemClock.elapsedRealtime(),90_000L,reportError.isNotBlank())
     private var reportSelected by mutableStateOf<String?>(null)
     private var reportRefresh by mutableIntStateOf(0)
     private var insightRows by mutableStateOf<List<JSONObject>>(emptyList())
@@ -306,10 +317,11 @@ class MainActivity : ComponentActivity() {
                     val next=validatedCalendarNetwork()
                     if(next!=calendarNetwork){
                         calendarNetwork=next;calendarConnectionEpoch++
-                        invalidateDayAuthority()
+                        invalidateDayAuthority();invalidateReportAuthority()
                         if(authenticated&&deviceUnlocked&&next!=null)reloadDay()
                     }
                     dayFresh=dayCurrent()
+                    reportConfirmed=reportCurrent()
                     delay(1000L)
                 }
             }
@@ -639,6 +651,7 @@ class MainActivity : ComponentActivity() {
         dayRequestActive = false
         bookingLoadGeneration++
         reportGeneration++
+        invalidateReportAuthority()
         insightGeneration++
         reportRange = null
         pendingReportExport = null
@@ -3062,42 +3075,63 @@ class MainActivity : ComponentActivity() {
             visits.optInt("recoveredCount", 0))
     }
 
-    private fun loadReport(range: Pair<LocalDate, LocalDate>) {
-        val generation = ++reportGeneration
-        if (range != reportRange) reportRows = emptyList()
-        reportRange = range
-        reportBusy = true
-        reportError = ""
-        reportVisits = null
-        r93FullReport = null
-        reportVisitError = ""
-        val (start, end) = range
-        lifecycleScope.launch(Dispatchers.IO) {
-            try {
-                check(api.verifyOwnerSession() == "owner") { "Chỉ chủ tiệm được xem báo cáo." }
-                val from = start.format(dayFmt)
-                val to = end.format(dayFmt)
-                val bundle = r93ReportReader.read(R93ParityPolicy.Range(start,end),force=true)
-                val data = bundle.bookings
-                val summary = loadServiceVisitSummary(from, to, data, bundle.report)
-                withContext(Dispatchers.Main) {
-                    if (generation == reportGeneration && authenticated && !staffAccount &&
-                        reportRange == range) {
-                        reportRows = data
-                        reportVisits = summary
-                        r93FullReport = bundle
+    private fun loadReport(range: Pair<LocalDate, LocalDate>,force:Boolean=true) {
+        if(!authenticated||staffAccount||!deviceUnlocked)return
+        if(!force&&reportBusy&&reportRange==range)return
+        val generation=++reportGeneration
+        if(range!=reportRange){
+            reportRows=emptyList();reportVisits=null;r93FullReport=null;reportSelected=null
+            invalidateReportAuthority()
+        }
+        reportRange=range
+        reportBusy=true
+        reportVisitError=""
+        val session=r93Session
+        val epoch=calendarConnectionEpoch
+        val network=validatedCalendarNetwork()
+        val ticket=runCatching{HNNativeSession.current()}.getOrElse{reportBusy=false;openLogin();return}
+        if(network==null){
+            invalidateReportAuthority();reportError="Ngoại tuyến · chỉ xem báo cáo đã xác nhận.";reportBusy=false
+            return
+        }
+        val (start,end)=range
+        lifecycleScope.launch(Dispatchers.IO){
+            try{
+                check(HNNativeSession.isCurrent(ticket)&&api.verifyOwnerSession()=="owner"&&HNNativeSession.isCurrent(ticket))
+                val bundle=r93ReportReader.read(R93ParityPolicy.Range(start,end),force=force)
+                val data=bundle.bookings
+                val summary=loadServiceVisitSummary(start.format(dayFmt),end.format(dayFmt),data,bundle.report)
+                withContext(Dispatchers.Main){
+                    if(generation!=reportGeneration||!authenticated||staffAccount||reportRange!=range||
+                        session!=r93Session||epoch!=calendarConnectionEpoch||network!=validatedCalendarNetwork()||
+                        !HNNativeSession.isCurrent(ticket))return@withContext
+                    // Preserve identical values; an unchanged background read must not replace the UI tree.
+                    if(r93FullReport?.version!=bundle.version||reportVisits==null||r93FullReport?.range!=bundle.range){
+                        reportRows=data;reportVisits=summary;r93FullReport=bundle
+                    }
+                    reportError=""
+                    reportConfirmedTicket=ticket;reportConfirmedEpoch=epoch;reportConfirmedAt=android.os.SystemClock.elapsedRealtime()
+                    reportConfirmed=reportCurrent()
+                }
+            }catch(e:kotlinx.coroutines.CancellationException){throw e}
+            catch(_:ApiClient.AuthException){
+                withContext(Dispatchers.Main){if(generation==reportGeneration&&session==r93Session)openLogin()}
+            }catch(e:Exception){
+                withContext(Dispatchers.Main){
+                    if(generation==reportGeneration&&session==r93Session){
+                        invalidateReportAuthority()
+                        if(!R96ReadFreshness.retainTransportFailure(HNNativeSession.isCurrent(ticket),e is java.io.IOException)){
+                            reportRows=emptyList();reportVisits=null;r93FullReport=null;reportSelected=null
+                        }
+                        reportError="Chưa xác minh được báo cáo. Hãy đồng bộ lại."
                     }
                 }
-            } catch (_: ApiClient.AuthException) {
-                withContext(Dispatchers.Main) { if (generation == reportGeneration) openLogin() }
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) { if (generation == reportGeneration) reportError = e.message ?: "Không tải được báo cáo." }
-            } finally { withContext(Dispatchers.Main) { if (generation == reportGeneration) reportBusy = false } }
+            }finally{withContext(Dispatchers.Main){if(generation==reportGeneration)reportBusy=false}}
         }
     }
 
     private fun exportReport128(summary: ServiceVisitSummary, bookings: List<JSONObject>) {
-        if (!authenticated || staffAccount || reportBusy || reportError.isNotBlank() || pendingReportExport != null) return
+        if (!reportCurrent() || reportBusy || pendingReportExport != null) return
         val rows = mutableListOf(
             listOf("HouseNail", summary.from, summary.to),
             listOf("Tổng lượt phục vụ", "Qua đặt lịch", "Đến trực tiếp", "Tổng đặt lịch", "Khách quay lại"),
@@ -3253,12 +3287,18 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun Reports(p: Palette) {
         val range = Manager128Policy.range(reportPeriod, reportAnchor, reportCustom)
-        LaunchedEffect(range, reportRefresh) { loadReport(range) }
+        LaunchedEffect(range,reportRefresh,calendarConnectionEpoch) { loadReport(range) }
+        LaunchedEffect(range,r93Session){
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED){
+                while(true){delay(45_000L);loadReport(range,force=false)}
+            }
+        }
         val categories = listOf("Tổng lịch", "Hoàn thành", "Đã hủy", "Không đến", "Chưa hoàn thành", "Khách duy nhất")
         var now by remember { mutableStateOf(java.time.LocalDateTime.now(zone)) }
         LaunchedEffect(Unit) { while (true) { now = java.time.LocalDateTime.now(zone); delay(60_000L) } }
         val summary = reportVisits
-        val verified = reportRange == range && !reportBusy && reportError.isBlank() && summary != null
+        val displayable=reportRange==range&&summary!=null
+        val verified=displayable&&reportConfirmed&&reportCurrent()&&!reportBusy
         var attendanceEntry by remember(r93Session,range){mutableStateOf<R93ReportReader.Entry?>(null)}
         val pending = reportFilter("Chưa hoàn thành", reportRows, false)
         val remaining = pending.filter {
@@ -3313,19 +3353,22 @@ class MainActivity : ComponentActivity() {
                 text = { Text("$reconcileLabel · Chỉ ghép nếu chắc chắn là cùng một lần phục vụ. Điểm trên thẻ không thay đổi.") },
                 dismissButton = { TextButton(onClick = { reconcile = null }) { Text("Hủy") } },
                 confirmButton = { TextButton(enabled = verified && !reconcileBusy, onClick = {
+                    val ticket=reportConfirmedTicket?:return@TextButton
+                    if(!reportCurrent()||reportBusy)return@TextButton
+                    invalidateReportAuthority()
                     reconcile = null
                     reconcileBusy = true
                     reconcileError = ""
                     scope.launch {
                         try {
                             withContext(Dispatchers.IO) {
-                                check(api.verifyOwnerSession() == "owner")
-                                api.call("adminLinkServiceVisit", JSONArray().put(choice.first).put(choice.second))
+                                check(HNNativeSession.isCurrent(ticket)&&api.verifyOwnerSession()=="owner"&&HNNativeSession.isCurrent(ticket))
+                                api.callForSession(ticket,"adminLinkServiceVisit", JSONArray().put(choice.first).put(choice.second))
                             }
                             reportRefresh++
                         } catch (e: kotlinx.coroutines.CancellationException) { throw e }
                         catch (_: ApiClient.AuthException) { openLogin() }
-                        catch (_: Exception) { reconcileError = "Chưa xác nhận được thao tác. Tải lại và kiểm tra trước khi thử lại." }
+                        catch (_: Exception) { invalidateReportAuthority();reportRefresh++;reconcileError = "Chưa xác nhận được thao tác. Tải lại và kiểm tra trước khi thử lại." }
                         finally { reconcileBusy = false }
                     }
                 }) { Text("Ghép lượt") } })
@@ -3334,7 +3377,7 @@ class MainActivity : ComponentActivity() {
         LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             val selected = reportSelected
             if (selected != null) {
-                if (!verified) item { Text("Chưa xác minh được danh sách. Hãy quay lại và tải lại báo cáo.") }
+                if (!displayable) item { Text("Chưa xác minh được danh sách. Hãy quay lại và tải lại báo cáo.") }
                 else {
                     val source = metrics[selected] ?: visitMetrics[selected].orEmpty()
                     val rows = source.filter(::matches).sortedBy { it.optString("date") + it.optString("time") }
@@ -3342,6 +3385,7 @@ class MainActivity : ComponentActivity() {
                         OutlinedTextField(search, { search = it }, label = { Text("Tên, số điện thoại, dịch vụ") },
                             singleLine = true, modifier = Modifier.fillMaxWidth())
                         Text("${rows.size} / ${source.size} bản ghi", color = p.secondary)
+                        if(!verified)Text("Bản xác nhận trước · chỉ xem",fontSize=12.sp,color=p.secondary)
                     }
                     items(rows.size) { index ->
                         val entry = rows[index]
@@ -3399,11 +3443,12 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
-                    if (reportBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    if (reportBusy&&!displayable) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    if(displayable&&!verified)Text("Bản xác nhận trước · chỉ xem",color=p.secondary,fontSize=12.sp)
                     if (reportError.isNotBlank()) Text(reportError, color = MaterialTheme.colorScheme.error)
                     if (reportVisitError.isNotBlank()) Text(reportVisitError, color = MaterialTheme.colorScheme.error)
                 }
-                if (!verified || summary == null) {
+                if (!displayable || summary == null) {
                     item { Text(if (reportBusy) "Đang tải báo cáo…" else "Chưa xác minh được số liệu. Hãy cập nhật.", color = p.secondary) }
                 } else {
                     if (reportTab == "Tổng quan") {
@@ -3563,7 +3608,7 @@ class MainActivity : ComponentActivity() {
                                     reportJsonRows(candidate.optJSONArray("bookings")).orEmpty().forEach { booking ->
                                         val eventId = candidate.optString("eventId")
                                         val bookingId = booking.optString("id")
-                                        if (eventId.isNotBlank() && bookingId.isNotBlank()) OutlinedButton(enabled = !reconcileBusy, onClick = {
+                                        if (eventId.isNotBlank() && bookingId.isNotBlank()) OutlinedButton(enabled = verified && !reconcileBusy, onClick = {
                                             reconcileLabel = candidate.optString("name") + " · " + booking.optString("time")
                                             reconcile = eventId to bookingId
                                         }) { Text("Ghép với lịch " + booking.optString("time") + " · " + booking.optString("service")) }
@@ -3574,7 +3619,7 @@ class MainActivity : ComponentActivity() {
                     }
                     item {
                         if (summary.recoveredCount > 0) Text("${summary.recoveredCount} lượt cũ đã đối chiếu.")
-                        OutlinedButton(enabled = !reconcileBusy, onClick = { exportReport128(summary, reportRows) }, modifier = Modifier.fillMaxWidth()) { Text("Xuất báo cáo CSV") }
+                        OutlinedButton(enabled = verified && !reconcileBusy, onClick = { exportReport128(summary, reportRows) }, modifier = Modifier.fillMaxWidth()) { Text("Xuất báo cáo CSV") }
                         TextButton(onClick = { screen = "owner-tools:loyalty" }) { Text("Kiểm tra dữ liệu tích điểm") }
                         Text("Số liệu từ API HouseNail; không suy đoán doanh thu.", fontSize = 12.sp, color = p.secondary)
                     }
@@ -3583,7 +3628,7 @@ class MainActivity : ComponentActivity() {
         }
         attendanceEntry?.let{entry->
             R93AttendanceEditor(api,p,lifecycle,r93Session,entry,
-                {authenticated&&!staffAccount&&!reportBusy&&reportError.isBlank()&&r93FullReport===entry},
+                {reportCurrent()&&!reportBusy&&r93FullReport===entry},
                 {attendanceEntry=null},{reportRefresh++;reloadDay()},::openLogin)
         }
     }
@@ -3813,7 +3858,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         calendarConnectionEpoch++
-        invalidateDayAuthority()
+        invalidateDayAuthority();invalidateReportAuthority()
         offlineAccess=null
         if (lockEnabled) deviceUnlocked = false
         super.onStop()

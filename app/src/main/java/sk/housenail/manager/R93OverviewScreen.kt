@@ -61,27 +61,30 @@ internal fun R93OwnerOverview(
                 try {
                     val value=withContext(Dispatchers.IO){ reader.read(range,force=forceNext) }
                     forceNext=false
-                    entry=value; error=null
+                    if(entry?.version!=value.version||entry?.range!=value.range)entry=value
+                    error=null
                     val comparison=R93ParityPolicy.comparison(period,anchor,LocalDate.now(R93ParityPolicy.salonZone))
-                    previous=null
+                    if(previous?.first!=comparison)previous=null
                     if(comparison!=null) {
                         try {
                             val count=withContext(Dispatchers.IO){ reader.previous(comparison.previous) }
                             previous=comparison to count
                         } catch(e:CancellationException){throw e}
                         catch(e:ApiClient.AuthException){onLogin(); return@repeatOnLifecycle}
-                        catch(_:Exception){ /* no invented zero */ }
+                        catch(e:Exception){if(e !is java.io.IOException)previous=null}
                     }
-                    usageFresh=false
                     try {
                         usage=withContext(Dispatchers.IO){reader.usage()}
                         usageFresh=true
                     } catch(e:CancellationException){throw e}
                     catch(e:ApiClient.AuthException){onLogin(); return@repeatOnLifecycle}
-                    catch(_:Exception){ /* keep verified same-session summary only */ }
+                    catch(e:Exception){usageFresh=false;if(e !is java.io.IOException)usage=null}
                 } catch(e:CancellationException){throw e}
                 catch(e:ApiClient.AuthException){entry=null; usage=null; onLogin(); return@repeatOnLifecycle}
-                catch(_:Exception){error="Chưa xác minh được báo cáo. Hãy đồng bộ lại."; usageFresh=false;previous=null}
+                catch(e:Exception){
+                    if(e !is java.io.IOException){entry=null;usage=null;previous=null;list=null}
+                    error="Chưa xác minh được báo cáo. Hãy đồng bộ lại.";usageFresh=false
+                }
                 finally {busy=false}
                 delay(if(error==null) 60_000L else 15_000L)
             }
