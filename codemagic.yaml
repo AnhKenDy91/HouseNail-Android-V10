@@ -1,0 +1,80 @@
+# R106 canonical Manager Android; manual QA only, no store publishing.
+workflows:
+  manager-android-qa:
+    name: HouseNail Manager Android 21.10.152 - R106 QA APK
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      java: 17
+    cache:
+      cache_paths:
+        - $HOME/.gradle/caches
+    scripts:
+      - name: Verify canonical source and prepare SDK
+        script: |
+          set -euo pipefail
+          python3 scripts/verify-r106-source.py
+          mkdir -p android-qa
+          sdk="$ANDROID_SDK_ROOT"
+          test -d "$sdk"
+          printf 'sdk.dir=%s\n' "$sdk" > local.properties
+          sdkmanager=$(command -v sdkmanager || true)
+          if [ -z "$sdkmanager" ]; then
+            sdkmanager=$(find "$sdk/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort | tail -n 1)
+          fi
+          test -x "$sdkmanager"
+          yes | "$sdkmanager" --licenses > /dev/null || true
+          "$sdkmanager" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+          java -version
+      - name: Verify Gradle distribution and compile native debug APK
+        script: |
+          set -euo pipefail
+          dir=$(mktemp -d)
+          trap 'rm -rf "$dir"' EXIT
+          curl --fail --silent --show-error --location --retry 2 https://services.gradle.org/distributions/gradle-8.9-bin.zip -o "$dir/gradle.zip"
+          printf '%s  %s\n' 'd725d707bfabd4dfdc958c624003b3c80accc03f7037b5122c4b1d0ef15cecab' "$dir/gradle.zip" | shasum -a 256 -c -
+          unzip -q "$dir/gradle.zip" -d "$dir"
+          "$dir/gradle-8.9/bin/gradle" --no-daemon --stacktrace :app:lintDebug :app:testDebugUnitTest :app:assembleDebug 2>&1 | tee android-qa/build.log
+      - name: Verify APK identity and package QA evidence
+        script: |
+          set -euo pipefail
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          test -s "$apk"
+          sdk="$ANDROID_SDK_ROOT"
+          analyzer=$(command -v apkanalyzer || true)
+          if [ -z "$analyzer" ]; then
+            analyzer=$(find "$sdk/cmdline-tools" -type f -path '*/bin/apkanalyzer' | sort | tail -n 1)
+          fi
+          signer="$sdk/build-tools/35.0.0/apksigner"
+          test -x "$analyzer"
+          test -x "$signer"
+          "$analyzer" manifest print "$apk" > android-qa/manifest.xml
+          test "$("$analyzer" manifest application-id "$apk")" = sk.housenail.manager
+          test "$("$analyzer" manifest version-name "$apk")" = 21.10.152-qa
+          test "$("$analyzer" manifest version-code "$apk")" = 152
+          "$signer" verify --print-certs "$apk" > android-qa/signature.txt
+          cp "$apk" android-qa/HouseNail-Manager-21.10.152-R106-QA.apk
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          folder = Path('android-qa')
+          apk, = folder.glob('*.apk')
+          proof = json.loads(Path('hn-build-source.json').read_text())
+          metadata = {
+              'app': 'HouseNail Manager',
+              'applicationId': 'sk.housenail.manager',
+              'version': '21.10.152-qa',
+              'versionCode': 152,
+              'sourceCommit': proof['sourceCommit'],
+              'sha256': hashlib.sha256(apk.read_bytes()).hexdigest(),
+              'purpose': 'Debug QA only. Not a signed production release.',
+              'liveDeviceAndBackendQA': 'not performed',
+          }
+          (folder / 'build-info.json').write_text(json.dumps(metadata, indent=2) + '\n')
+          print(json.dumps(metadata, indent=2))
+          PY
+    artifacts:
+      - hn-build-source.json
+      - android-qa/**
+      - app/build/reports/lint-results-debug.*
+      - app/build/test-results/testDebugUnitTest/*.xml

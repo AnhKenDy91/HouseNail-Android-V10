@@ -16,7 +16,10 @@
     "app/src/main/java/sk/housenail/manager/MainActivity.kt",
     "app/src/test/java/sk/housenail/manager/R102CursorGateTest.kt",
     "app/src/main/java/sk/housenail/manager/R93HealthScreen.kt",
-    "app/src/test/java/sk/housenail/manager/R106HealthPolicyTest.kt"
+    "app/src/test/java/sk/housenail/manager/R106HealthPolicyTest.kt",
+    "codemagic.yaml",
+    ".github/workflows/build-apk.yml",
+    ".github/workflows/qa-full-audit-android.yml"
   ],
   "releaseStatus": "QA only; manual build; device/provider QA pending"
 }

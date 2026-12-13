@@ -1,7 +1,5 @@
 name: Build HouseNail Android V10 APK
 on:
-  push:
-    branches: [integration/android-150-r93-parity-qa]
   workflow_dispatch:
 permissions:
   contents: read
