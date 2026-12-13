@@ -13,8 +13,13 @@ class HouseNailFirebaseService : FirebaseMessagingService() {
     override fun onMessageReceived(message: RemoteMessage) {
         super.onMessageReceived(message)
         val data = message.data
-        val id = data["bookingId"] ?: data["id"] ?: return
-        val event = data["event"] ?: return
+        val event=data["event"]?:return
+        if(event=="member_card_created"){
+            val memberId=data["memberNotificationId"]?:return
+            BookingAlerts.receiveFcmMember(applicationContext,memberId)
+            return
+        }
+        val id=data["bookingId"]?:data["id"]?:return
         when (event) {
             "new" -> BookingAlerts.receiveFcmBooking(
                 applicationContext,
