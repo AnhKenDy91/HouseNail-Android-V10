@@ -320,11 +320,7 @@ internal fun R93StaffWorkReport(api:ApiClient,p:MainActivity.Palette,lifecycle:L
                             }
                             check(HNNativeSession.isCurrent(credential)&&api.verifiedSessionScope()==identity&&HNNativeSession.isCurrent(credential))
                             val sorted=map.values.sortedWith(compareBy<JSONObject>{it.optString("date")}.thenBy{it.optString("time")}.thenBy{it.optString("id")})
-                            val metrics=JSONObject().put("from",range.from.toString()).put("to",range.to.toString())
-                                .put("bookings",sorted.size).put("completed",sorted.count{R96StaffReportPolicy.matches(R93ReportReader.category(it),"Hoàn thành")})
-                                .put("remaining",sorted.count{R96StaffReportPolicy.matches(R93ReportReader.category(it),"Còn lại")})
-                                .put("cancelled",sorted.count{R96StaffReportPolicy.matches(R93ReportReader.category(it),"Đã hủy")})
-                                .put("review",sorted.count{R96StaffReportPolicy.matches(R93ReportReader.category(it),"Cần kiểm tra")})
+                            val metrics=R107OfflineReport.snapshot(range,sorted)
                             R93LocalStore.saveDisplay(credential,disk,"staff-report:${range.from}:${range.to}",metrics)
                             R93LocalStore.saveDisplay(credential,disk,"staff-report:latest",metrics)
                             credential to sorted

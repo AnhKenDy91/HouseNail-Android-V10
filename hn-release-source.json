@@ -32,9 +32,11 @@
     "app/src/test/java/sk/housenail/manager/R96StaffReportPolicyTest.kt",
     "app/src/main/java/sk/housenail/manager/PrintedCards.kt",
     "app/src/main/java/sk/housenail/manager/R107PrintGeometry.kt",
-    "app/src/test/java/sk/housenail/manager/R107PrintGeometryTest.kt"
+    "app/src/test/java/sk/housenail/manager/R107PrintGeometryTest.kt",
+    "app/src/main/java/sk/housenail/manager/R93OfflineScreen.kt",
+    "app/src/main/java/sk/housenail/manager/R107OfflineReport.kt"
   ],
-  "releaseStatus": "QA only; R107 dashboard/theme/inbox/staff report/A4 paper-card parity increment; manual native compile and cross-platform device QA required",
+  "releaseStatus": "QA only; R107 dashboard/theme/inbox/staff report/A4 paper-card/offline read-only parity increments; native compilation and device QA required",
   "parityReference": {
     "repository": "AnhKenDy1991/HouseNailManager-V3",
     "commit": "60350246e94e1cbf6723ffad9668432350e96bde",
