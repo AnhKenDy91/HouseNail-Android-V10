@@ -2406,6 +2406,10 @@ class MainActivity : ComponentActivity() {
         var count by remember(phone) { mutableIntStateOf(1) }
         var lockReason by remember(phone) { mutableStateOf("") }
         var confirmReward by remember(phone) { mutableStateOf(false) }
+        var confirmVisit by remember(phone,r93Session){mutableStateOf(false)}
+        var undoPreview by remember(phone,r93Session){mutableStateOf<Pair<R93LoyaltyUndoPolicy.Balance,R93LoyaltyUndoPolicy.Preview>?>(null)}
+        var undoTicket by remember(phone,r93Session){mutableStateOf<HNNativeSession.Ticket?>(null)}
+        var undoCheckedAt by remember(phone,r93Session){mutableLongStateOf(-1L)}
         var confirmDelete by remember(phone) { mutableStateOf<JSONObject?>(null) }
         var deleteReason by remember(phone) { mutableStateOf("") }
         var confirmLock by remember(phone) { mutableStateOf(false) }
@@ -2421,8 +2425,17 @@ class MainActivity : ComponentActivity() {
         val session=r93Session
         val scope = rememberCoroutineScope()
 
+        DisposableEffect(lifecycle,phone,session){
+            val observer=androidx.lifecycle.LifecycleEventObserver{_,event->
+                if(event==androidx.lifecycle.Lifecycle.Event.ON_PAUSE||event==androidx.lifecycle.Lifecycle.Event.ON_STOP){
+                    undoPreview=null;undoTicket=null;undoCheckedAt=-1L;confirmVisit=false;confirmReward=false
+                }
+            }
+            lifecycle.addObserver(observer);onDispose{lifecycle.removeObserver(observer)}
+        }
         LaunchedEffect(phone, memberRefresh,session) {
             busy = true
+            undoPreview=null;undoTicket=null;undoCheckedAt=-1L
             fresh=false
             visitRecovery=withContext(Dispatchers.IO){R93VisitJournal.requiresRecovery()}
             unassignedPrinted = false
@@ -2563,6 +2576,78 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        fun previewUndo(){
+            val b=card?.let{runCatching{R93UndoReader.balance(it)}.getOrNull()}?:return
+            if(busy||actionLoading||!authenticated||!deviceUnlocked||!fresh||visitRecovery||!R93LoyaltyUndoPolicy.eligible(b,staffAccount))return
+            val staff=staffAccount
+            busy=true;feedback="";undoPreview=null;undoTicket=null;undoCheckedAt=-1L
+            scope.launch{
+                try{
+                    val started=android.os.SystemClock.elapsedRealtime()
+                    val pair=withContext(Dispatchers.IO){
+                        val t=HNNativeSession.current()
+                        val identity=api.verifiedSessionScope()
+                        check(HNNativeSession.isCurrent(t)&&identity.startsWith(if(staff) "staff\n" else "owner\n"))
+                        check(!R93VisitJournal.requiresRecovery()){"Đối chiếu giao dịch tích điểm trước khi hoàn tác."}
+                        val rows=api.callForSession(t,"adminLoyaltyFind",JSONArray().put(phone)).getJSONArray("_value")
+                        require(rows.length()==1&&R93UndoReader.balance(rows.getJSONObject(0))==b){"Thẻ đã thay đổi. Tải lại trước khi hoàn tác."}
+                        val action=if(b.cycle==0)"adminLoyaltyRewardUndoPreview" else "adminLoyaltyUndoPreview"
+                        val result=R93UndoReader.preview(api.callForSession(t,action,JSONArray().put(b.cardId).put(b.issued).put(b.total)))
+                        require(R93LoyaltyUndoPolicy.matches(b,result,staff))
+                        check(HNNativeSession.isCurrent(t)&&api.verifiedSessionScope()==identity)
+                        t to result
+                    }
+                    if(current(pair.first)&&deviceUnlocked&&lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)&&
+                        android.os.SystemClock.elapsedRealtime()-started in 0L..120_000L){
+                        undoTicket=pair.first;undoPreview=b to pair.second;undoCheckedAt=started
+                    }
+                }catch(e:kotlinx.coroutines.CancellationException){throw e}
+                catch(e:ApiClient.AuthException){openLogin()}
+                catch(_:Exception){fresh=false;feedback="Chưa xác minh được lượt gần nhất. Tải lại thẻ trước khi hoàn tác."}
+                finally{busy=false}
+            }
+        }
+        fun undoVisit(amount:Int,reason:String,noDiscount:Boolean){
+            val pair=undoPreview?:return
+            val t=undoTicket?:return
+            val (b,preview)=pair
+            val staff=staffAccount
+            val valid=R93LoyaltyUndoPolicy.canUndo(b,preview,staff,amount,reason,noDiscount)
+            if(!valid||!current(t)||!fresh||busy||actionLoading||visitRecovery||!deviceUnlocked||
+                !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)||
+                android.os.SystemClock.elapsedRealtime()-undoCheckedAt !in 0L..120_000L){
+                undoPreview=null;undoTicket=null;fresh=false;feedback="Xem trước đã hết hạn. Tải lại thẻ.";return
+            }
+            undoPreview=null;undoTicket=null;undoCheckedAt=-1L;busy=true;fresh=false;feedback=""
+            scope.launch{
+                try{
+                    val updated=withContext(Dispatchers.IO){
+                        val identity=api.verifiedSessionScope()
+                        check(HNNativeSession.isCurrent(t)&&identity.startsWith(if(staff) "staff\n" else "owner\n"))
+                        check(!R93VisitJournal.requiresRecovery())
+                        val rows=api.callForSession(t,"adminLoyaltyFind",JSONArray().put(b.cardId)).getJSONArray("_value")
+                        require(rows.length()==1&&R93UndoReader.balance(rows.getJSONObject(0))==b)
+                        check(HNNativeSession.isCurrent(t)&&api.verifiedSessionScope()==identity)
+                        val args=JSONArray().put(b.cardId).put(b.issued).put(b.total).put(preview.token).put(amount).put(reason.trim())
+                        if(preview.correction)args.put(true)
+                        val action=if(preview.correction)"adminLoyaltyRewardUndoVisit" else "adminLoyaltyUndoVisit"
+                        val result=R93UndoReader.receipt(api.callForSession(t,action,args))
+                        require(R93LoyaltyUndoPolicy.receipt(b,preview,result,amount))
+                        val after=api.callForSession(t,"adminLoyaltyFind",JSONArray().put(b.cardId)).getJSONArray("_value")
+                        require(after.length()==1)
+                        val row=after.getJSONObject(0);val actual=R93UndoReader.balance(row)
+                        require(actual.cardId==b.cardId&&actual.issued==b.issued)
+                        check(HNNativeSession.isCurrent(t)&&api.verifiedSessionScope()==identity)
+                        row
+                    }
+                    if(current(t)){card=updated;memberRefresh++;reloadDay();toast("Đã hoàn tác $amount lượt · Đã lưu lịch sử.")}
+                }catch(e:kotlinx.coroutines.CancellationException){throw e}
+                catch(e:ApiClient.AuthException){openLogin()}
+                catch(_:Exception){feedback="Chưa xác nhận được kết quả. Tải lại và đối chiếu lịch sử thẻ, không tự hoàn tác lần nữa."}
+                finally{busy=false}
+            }
+        }
+
         fun needsReward(c: JSONObject): Boolean {
             val old = c.optInt("cycleVisits")
             return (old + count) / 6 > old / 6
@@ -2619,9 +2704,13 @@ class MainActivity : ComponentActivity() {
                             fontSize=12.sp,color=p.accent)
                         Spacer(Modifier.height(12.dp))
                         Button(
-                            onClick={ if(needsReward(c))confirmReward=true else addVisit(false) },
+                            onClick={ if(needsReward(c))confirmReward=true else confirmVisit=true },
                             modifier=Modifier.fillMaxWidth(), enabled=!busy&&!actionLoading&&fresh&&!visitRecovery&&c.optString("lockStatus")!="locked"
                         ){Text("Tích điểm +" + count)}
+                        val undoBalance=runCatching{R93UndoReader.balance(c)}.getOrNull()
+                        OutlinedButton(onClick={previewUndo()},enabled=fresh&&!busy&&!actionLoading&&!visitRecovery&&undoBalance?.let{R93LoyaltyUndoPolicy.eligible(it,staffAccount)}==true,modifier=Modifier.fillMaxWidth()){
+                            Text(if(undoBalance?.cycle==0&&!staffAccount)"Sửa lượt thứ 6 ghi nhầm" else "Hoàn tác lượt tích nhầm")
+                        }
                     }
                 }
                 if (!staffAccount) item {
@@ -2699,6 +2788,14 @@ class MainActivity : ComponentActivity() {
                 {memberPaperScan=null;startQr("member-paper")},{memberPaperScan=null;startQrPhoto("member-paper")},
                 {memberPaperScan=null},{memberRefresh++;loadMembers()},{showPaperManagement=false;memberPaperScan=null},::openLogin)
         }
+        undoPreview?.let{(balance,preview)->
+            R93UndoDialog(p,balance,preview,card?.optString("name").orEmpty(),staffAccount,
+                {undoPreview=null;undoTicket=null;undoCheckedAt=-1L},::undoVisit)
+        }
+        if(confirmVisit)AlertDialog(onDismissRequest={confirmVisit=false},title={Text("Xác nhận ghi lượt")},
+            text={Text("Ghi $count lượt cho "+(card?.optString("name")?.ifBlank{"khách"}?:"khách")+" sau khi đã hoàn thành dịch vụ và thanh toán?")},
+            confirmButton={TextButton(onClick={confirmVisit=false;addVisit(false)},enabled=fresh&&!busy&&!visitRecovery){Text("Đã hoàn thành và thanh toán · Ghi lượt")}},
+            dismissButton={TextButton(onClick={confirmVisit=false}){Text("Bỏ qua")}})
         if(confirmReward) AlertDialog(onDismissRequest={confirmReward=false},
             title={Text("Ưu đãi 10 €")},
             text={Text("Bạn đã thực sự áp dụng giảm giá cho khách chưa?")},

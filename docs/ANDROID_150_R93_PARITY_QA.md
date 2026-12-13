@@ -75,6 +75,9 @@ The IPA is not converted into an APK. Android remains native Kotlin/Compose, usi
 ## Member paper credential lifecycle
 - Native member details expose independent paper-card management. Both roles can attach unused stock to a verified member issuance; revocation is owner-only and requires a reason. Reads and receipt validation use the iOS adminPrintedStatus/Attach/Revoke contract. No automatic retry of uncertain changes. The electronic card and loyalty balance are not modified by these operations. Added lifecycle policy tests; camera/photo and staging verification remain required.
 
+## Native loyalty undo
+- Manual awards now require explicit completion/payment confirmation, matching iOS. Native undo preview and commit use the iOS ordinary/reward undo contracts and validate exact card issuance, balances, one-time preview token, reason, receipt and subsequent card identity. Staff cannot correct a reward-boundary visit; the owner must explicitly confirm that the EUR 10 discount was not actually applied. No automatic retry of uncertain writes. New pure Kotlin tests cover both modes. Actual backend/device behavior must still be verified on staging.
+
 ## Release blockers / remaining parity work
 - Offline history/detail coverage, offline grant/UI lifecycle and durable SmartSync/report storage real-device verification. Native encrypted conditional cache and storage controls now implemented; still require device verification.
 - Other mutation reconciliation, manual-visit journal/receipt staging verification, permission refresh, assignment/actual attendance real-device and staging verification, all booking mutation/error paths.
