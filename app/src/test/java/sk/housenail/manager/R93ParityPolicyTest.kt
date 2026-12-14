@@ -56,6 +56,15 @@ class R93ParityPolicyTest {
         assertFalse(p.validContacts(rows,1,listOf("c"),emptyList()))
         assertEquals(listOf("b","c"),p.fallbackSources(rows).unknown)
     }
+    @Test fun staffAssignmentIndexPreservesSharedBookingsAndUnassignedRows() {
+        val rows=listOf("a","b","c","d")
+        val ids=mapOf("a" to setOf("one"),"b" to setOf("one","two"),"c" to emptySet(),"d" to setOf("two"))
+        val indexed=p.groupByAssignment(rows){ids.getValue(it)}
+        assertEquals(listOf("a","b"),indexed["one"])
+        assertEquals(listOf("b","d"),indexed["two"])
+        assertEquals(setOf("one","two"),indexed.keys)
+        assertTrue(p.groupByAssignment(emptyList<String>()){emptySet()}.isEmpty())
+    }
     @Test fun slotsRejectElapsedAndMalformedTimes() {
         val now=LocalDateTime.parse("2026-12-13T10:01")
         assertEquals(listOf("10:30","11:00"),p.validSlots(now.toLocalDate(),listOf("10:00","10:30","11:00","11:00","25:00","x"),now))

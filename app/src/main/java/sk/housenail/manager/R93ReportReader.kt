@@ -37,12 +37,14 @@ internal class R93ReportReader(private val api: ApiClient) {
         val from=range.from.toString();val to=range.to.toString()
         val diskGeneration=R93LocalStore.generation()
         val key="report:"+from+":"+to
-        val prior=cache[range]?:runCatching{
+        // A forced read never sends a cached tag, so skip the disk read and
+        // validation entirely. Normal reads still verify cached bundles.
+        val prior=if(force)null else (cache[range]?:runCatching{
             val saved=R93LocalStore.transport(credential,key)?:return@runCatching null
             val full=saved.getJSONObject("bundle")
             val checked=validate(full,range)
             Cached(credential,identity,checked,full.toString())
-        }.getOrNull()
+        }.getOrNull())
         fun current():Boolean=HNNativeSession.isCurrent(credential)&&api.verifiedSessionScope()==identity
         fun load(known:String?):JSONObject {
             val args=JSONArray().put(from).put(to)
@@ -177,12 +179,18 @@ internal class R93ReportReader(private val api: ApiClient) {
                     number(assignment,"uniqueAssigned")==assigned.size && number(assignment,"unassigned")==bookings.size-assigned.size &&
                     number(assignment,"shared")==assigned.count{staffIds.getValue(text(it,"id")).size>1} &&
                     staffKeys.toSet().containsAll(staffIds.values.flatten()))
+                // Index each assignment once rather than scan every appointment
+                // for each staff member. A shared booking still belongs to each
+                // assigned staff member exactly once.
+                val byStaff=R93ParityPolicy.groupByAssignment(assigned){staffIds.getValue(text(it,"id"))}
                 for(s in staff) {
-                    val mine=assigned.filter{text(s,"id") in staffIds.getValue(text(it,"id"))}
-                    require(number(s,"assigned")==mine.size && number(s,"completed")==mine.count{category(it)=="Hoàn thành"} &&
-                        number(s,"remaining")==mine.count{category(it) in listOf("Đang chờ","Đã đến","Đang làm")} &&
-                        number(s,"noShow")==mine.count{category(it)=="Không đến"} && number(s,"cancelled")==mine.count{category(it)=="Đã hủy"} &&
-                        number(s,"review")==mine.count{category(it)=="Cần kiểm tra"})
+                    val mine=byStaff[text(s,"id")].orEmpty()
+                    val counts=mine.groupingBy(::category).eachCount()
+                    fun count(label:String)=counts[label]?:0
+                    require(number(s,"assigned")==mine.size && number(s,"completed")==count("Hoàn thành") &&
+                        number(s,"remaining")==count("Đang chờ")+count("Đã đến")+count("Đang làm") &&
+                        number(s,"noShow")==count("Không đến") && number(s,"cancelled")==count("Đã hủy") &&
+                        number(s,"review")==count("Cần kiểm tra"))
                 }
             }
             val keys=bookings.map(::key); val groups=report.optJSONObject("overviewGroups")

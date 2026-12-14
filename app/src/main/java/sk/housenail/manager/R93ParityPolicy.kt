@@ -98,6 +98,13 @@ internal object R93ParityPolicy {
         }
         return digits.takeIf { it.length in 7..15 }
     }
+    // Shared appointments appear once in each assigned staff member's list;
+    // unassigned appointments do not enter any staff bucket.
+    fun <T> groupByAssignment(rows: List<T>, ids: (T) -> Set<String>): Map<String, List<T>> {
+        val result = linkedMapOf<String, MutableList<T>>()
+        for (row in rows) for (id in ids(row)) result.getOrPut(id) { mutableListOf() }.add(row)
+        return result
+    }
     data class BookingKey(val id: String, val category: String, val phone: String?, val bookingSource: String)
     data class SourceGroups(val app: List<String>, val web: List<String>, val management: List<String>, val unknown: List<String>) {
         val all get() = app + web + management + unknown
