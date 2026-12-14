@@ -19,6 +19,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.time.Instant
@@ -29,13 +30,18 @@ import java.time.format.DateTimeFormatter
 internal object R93HealthPolicy {
     data class Check(val id:String,val status:String,val count:Int?,val truncated:Boolean){
         val title get()=titles[id]?:id
+        val clearConfirmed get()=status=="clear"&&count==0&&!truncated
+        val needsReview get()=status=="review"||(count?:0)>0
         val result get()=when{
-            status=="clear"&&count==0->"Không phát hiện"
+            clearConfirmed->"Không phát hiện"
             status=="review"&&count!=null&&count>0->"Cần xem: "+count+(if(truncated)"+" else "")
             else->"Chưa xác minh"
         }
     }
-    data class Audit(val checkedAt:String,val complete:Boolean,val requiresReview:Boolean,val checks:List<Check>)
+    data class Audit(val checkedAt:String,val complete:Boolean,val requiresReview:Boolean,val checks:List<Check>){
+        val reviewNeeded get()=requiresReview||checks.any{it.needsReview}
+        val allChecksClear get()=complete&&!reviewNeeded&&checks.isNotEmpty()&&checks.all{it.clearConfirmed}
+    }
     private val titles=mapOf("loyaltyBalance" to "Số dư tích điểm","activePaperIssuance" to "Phiên phát hành QR giấy",
         "duplicateActivePaper" to "QR giấy trùng","orphanBookingAccount" to "Liên kết lịch / tài khoản",
         "orphanPhoneAccount" to "Liên kết số điện thoại","ambiguousPhone" to "Số điện thoại trùng",
@@ -148,6 +154,8 @@ internal fun R93HealthScreen(api:ApiClient,p:MainActivity.Palette,session:String
     var generation by remember(session){mutableStateOf(0L)}
     var healthCurrent by remember(session){mutableStateOf(false)}
     var auditCurrent by remember(session){mutableStateOf(false)}
+    var healthReceipt by remember(session){mutableStateOf(0L)}
+    var auditReceipt by remember(session){mutableStateOf(0L)}
     var pending by remember(session){mutableStateOf<kotlinx.coroutines.Job?>(null)}
     var error by remember(session){mutableStateOf<String?>(null)}
     var active by remember(session){mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))}
@@ -169,8 +177,8 @@ internal fun R93HealthScreen(api:ApiClient,p:MainActivity.Palette,session:String
                 }
                 check(HNNativeSession.isCurrent(ticket))
                 if(active&&request==generation)when(data){
-                    is R93HealthPolicy.Audit->{audit=data;auditCurrent=true}
-                    is R93HealthPolicy.Health->{health=data;healthCurrent=true}
+                    is R93HealthPolicy.Audit->{audit=data;auditCurrent=true;auditReceipt++}
+                    is R93HealthPolicy.Health->{health=data;healthCurrent=true;healthReceipt++}
                 }
             }catch(e:CancellationException){throw e}
             catch(e:ApiClient.AuthException){if(active&&request==generation)onLogin()}
@@ -190,6 +198,13 @@ internal fun R93HealthScreen(api:ApiClient,p:MainActivity.Palette,session:String
         lifecycle.addObserver(observer);onDispose{
             lifecycle.removeObserver(observer);generation++;pending?.cancel();pending=null
         }
+    }
+    // Expire the label without automatically sending a new API request.
+    LaunchedEffect(session,healthReceipt){
+        if(healthCurrent){delay(300_000L);healthCurrent=false}
+    }
+    LaunchedEffect(session,auditReceipt){
+        if(auditCurrent){delay(300_000L);auditCurrent=false}
     }
     LaunchedEffect(session,active){if(active&&!busy)load(false)}
     LazyColumn(contentPadding=PaddingValues(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
@@ -212,7 +227,7 @@ internal fun R93HealthScreen(api:ApiClient,p:MainActivity.Palette,session:String
                 Text("Toàn vẹn dữ liệu",fontWeight=FontWeight.Bold,color=p.ink)
                 if(a!=null){
                     if(!auditCurrent)Text("Kết quả kiểm tra lần trước",fontSize=12.sp,color=p.secondary)
-                    Text(if(a.requiresReview)"Có dữ liệu cần đối chiếu." else if(a.complete)"Không phát hiện bất thường theo quy tắc đã chạy." else "Một số quy tắc chưa kiểm tra được.",fontSize=13.sp,color=p.secondary)
+                    Text(if(a.reviewNeeded)"Có dữ liệu cần đối chiếu." else if(a.allChecksClear)"Không phát hiện bất thường theo quy tắc đã chạy." else "Một số quy tắc chưa kiểm tra được.",fontSize=13.sp,color=p.secondary)
                     a.checks.forEach{check->R93HealthRow(p,check.title,check.result)}
                     R93HealthRow(p,"Kiểm tra lúc",a.checkedAt)
                 }
