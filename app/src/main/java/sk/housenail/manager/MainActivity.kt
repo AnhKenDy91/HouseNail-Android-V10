@@ -94,6 +94,8 @@ class MainActivity : ComponentActivity() {
     private var offlineAccess by mutableStateOf<R93LocalStore.Grant?>(null)
     private var loginInFlight = false
     private var sessionCheckGeneration = 0
+    private var retrySessionWhenOnline = false
+    private var nextSessionRetryElapsed = 0L
     private var feedbackMessage by mutableStateOf<String?>(null)
     private var feedbackSession by mutableStateOf<String?>(null)
     private var staffAccount by mutableStateOf(false)
@@ -280,31 +282,7 @@ class MainActivity : ComponentActivity() {
         if (!crashPrefs.getBoolean("sanitized_v2", false)) {
             crashPrefs.edit().remove("last_crash").putBoolean("sanitized_v2", true).apply()
         }
-        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
-            try {
-                val trace = buildString {
-                    var cause: Throwable? = error
-                    val seen = java.util.Collections.newSetFromMap(
-                        java.util.IdentityHashMap<Throwable, Boolean>())
-                    var depth = 0
-                    while (cause != null && depth < 5) {
-                        val item = cause
-                        if (!seen.add(item)) break
-                        appendLine(item.javaClass.name)
-                        item.stackTrace.take(32).forEach { frame ->
-                            appendLine("  at " + frame.className + "." + frame.methodName +
-                                ":" + frame.lineNumber)
-                        }
-                        cause = item.cause
-                        depth++
-                    }
-                }
-                crashPrefs.edit().putString("last_crash", trace.take(7000)).commit()
-            } catch (_: Throwable) { }
-            if (previousHandler != null) previousHandler.uncaughtException(thread, error)
-            else android.os.Process.killProcess(android.os.Process.myPid())
-        }
+        R108StartupCrashRecorder.install(crashPrefs)
         val previousCrash = crashPrefs.getString("last_crash", null)
         if (!previousCrash.isNullOrBlank()) {
             setContent {
@@ -342,6 +320,9 @@ class MainActivity : ComponentActivity() {
                         invalidateDayAuthority();invalidateReportAuthority()
                         if(authenticated&&deviceUnlocked&&next!=null)reloadDay()
                     }
+                    if(R108StartupPolicy.shouldRetry(retrySessionWhenOnline,next!=null,
+                        authenticated,loginInFlight,actionLoading,offlineAccess!=null,
+                        android.os.SystemClock.elapsedRealtime(),nextSessionRetryElapsed))verifySession()
                     dayFresh=dayCurrent()
                     reportConfirmed=reportCurrent()
                     delay(1000L)
@@ -394,13 +375,22 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun verifySession() {
-        if(loginInFlight) return
+        if(!R108StartupPolicy.canVerify(authenticated,loginInFlight,actionLoading))return
+        retrySessionWhenOnline=false
         offlineCandidate=null
         offlineAccess=null
         val generation=++sessionCheckGeneration
         actionLoading = true
         lifecycleScope.launch(Dispatchers.IO) {
+            val expected=runCatching{HNNativeSession.current()}.getOrNull()
             try {
+                // A missing token is still an authentication failure. Only skip
+                // the network request when Android confirms there is no active network.
+                if(expected!=null){
+                    val networkManager=getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+                    if(networkManager!=null&&networkManager.activeNetwork==null)
+                        throw java.net.NoRouteToHostException()
+                }
                 val role = api.verifyOwnerSession()
                 withContext(Dispatchers.Main) {
                     if(generation!=sessionCheckGeneration || loginInFlight) return@withContext
@@ -423,10 +413,13 @@ class MainActivity : ComponentActivity() {
             catch (e: Exception) {
                 val connectivity=e is java.net.UnknownHostException||e is java.net.ConnectException||
                     e is java.net.SocketTimeoutException||e is java.net.NoRouteToHostException
-                val grant=if(connectivity)R93LocalStore.grant() else {R93LocalStore.invalidateGrant();null}
+                val grant=if(connectivity&&HNNativeSession.isCurrent(expected))R93LocalStore.grant() else null
                 withContext(Dispatchers.Main) {
-                    if(generation==sessionCheckGeneration){
+                    if(generation==sessionCheckGeneration&&!loginInFlight&&HNNativeSession.isCurrent(expected)){
+                        if(!connectivity)R93LocalStore.invalidateGrant()
                         offlineCandidate=grant
+                        retrySessionWhenOnline=connectivity
+                        nextSessionRetryElapsed=android.os.SystemClock.elapsedRealtime()+30_000L
                         if(grant==null)toast("Không xác minh được phiên. Kiểm tra mạng và thử lại.")
                     }
                 }
@@ -676,6 +669,7 @@ class MainActivity : ComponentActivity() {
     private fun openLogin() {
         if(loginInFlight) return
         loginInFlight=true
+        retrySessionWhenOnline=false
         offlineCandidate=null
         offlineAccess=null
         sessionCheckGeneration++
@@ -5370,6 +5364,7 @@ class MainActivity : ComponentActivity() {
 
     private fun logout() {
         if(!authenticated) return
+        retrySessionWhenOnline=false
         offlineCandidate=null;offlineAccess=null
         sessionCheckGeneration++
         r93Session = UUID.randomUUID().toString()
