@@ -136,9 +136,11 @@ final class R93LocalStore {
         boolean staff=scope.startsWith("staff\n");
         if(staff&&(key.startsWith("report:")||key.startsWith("history:")))return;
         if(!staff&&key.startsWith("staff-report:"))return;
-        save(ticket,expectedGeneration,"display:"+key,value);
+        // A successful save already authenticated the existing bytes or sealed
+        // the new record. Avoid decrypting and parsing that same payload again.
+        if(!save(ticket,expectedGeneration,"display:"+key,value))return;
         if(R107OfflineCatalog.allowed(key,staff))try{
-            if(read(scope,"display:"+key)==null)return;
+            if(generation!=expectedGeneration||!HNNativeSession.isCurrent(ticket))return;
             List<String> previous=new ArrayList<>();
             JSONObject entry=read(scope,"display:catalog");
             JSONArray entries=entry==null?null:entry.getJSONObject("value").optJSONArray("slots");
@@ -188,25 +190,28 @@ final class R93LocalStore {
             return g.same(grant())?j:null;
         }catch(Exception e){return null;}
     }
-    private static void save(HNNativeSession.Ticket ticket,long expectedGeneration,String key,JSONObject value){
-        if(dir==null||generation!=expectedGeneration||!HNNativeSession.isCurrent(ticket))return;
-        String scope=HNNativeSession.verifiedScope(ticket);if(!validScope(scope))return;
+    // True means a fresh authenticated record survived the storage quota.
+    private static boolean save(HNNativeSession.Ticket ticket,long expectedGeneration,String key,JSONObject value){
+        if(dir==null||generation!=expectedGeneration||!HNNativeSession.isCurrent(ticket))return false;
+        String scope=HNNativeSession.verifiedScope(ticket);if(!validScope(scope))return false;
         try{
-            if(!HNVerifiedCache.safeForDisk(value,0)){remove(ticket,key);return;}
+            if(!HNVerifiedCache.safeForDisk(value,0)){remove(ticket,key);return false;}
             String id=slot(scope,key);File f=new File(dir,R107SnapshotPolicy.fileName(id,key));long now=System.currentTimeMillis();
             JSONObject envelope=new JSONObject().put("at",now).put("value",value);
             boolean ownerHistory=scope.startsWith("owner\n")&&key.matches("display:history:[0-9]{7,15}");
             if(ownerHistory)envelope.put("kind","owner-history").put("scopeProof",hash("hn-history-scope-v1:"+scope));
             byte[] raw=envelope.toString().getBytes(StandardCharsets.UTF_8);
-            if(raw.length>HNSealedFiles.MAX_BYTES){remove(ticket,key);return;}
+            if(raw.length>HNSealedFiles.MAX_BYTES){remove(ticket,key);return false;}
             JSONObject prior=read(scope,key);
             if(prior!=null&&f.isFile()&&(!ownerHistory||"owner-history".equals(prior.optString("kind")))&&
-                now-prior.optLong("at")<3600000&&prior.getJSONObject("value").toString().equals(value.toString()))return;
-            if(!HNNativeSession.isCurrent(ticket)||generation!=expectedGeneration)return;
+                now-prior.optLong("at")<3600000&&prior.getJSONObject("value").toString().equals(value.toString()))
+                return generation==expectedGeneration&&HNNativeSession.isCurrent(ticket);
+            if(!HNNativeSession.isCurrent(ticket)||generation!=expectedGeneration)return false;
             HNSealedFiles.write(f,ALIAS,id,raw);
             if(R107SnapshotPolicy.longDisplay(key))HNSealedFiles.erase(new File(dir,id+".bin"));
             prune();
-        }catch(Exception ignored){}
+            return f.isFile()&&generation==expectedGeneration&&HNNativeSession.isCurrent(ticket);
+        }catch(Exception ignored){return false;}
     }
     private static void remove(HNNativeSession.Ticket ticket,String key){
         String scope=HNNativeSession.verifiedScope(ticket);
