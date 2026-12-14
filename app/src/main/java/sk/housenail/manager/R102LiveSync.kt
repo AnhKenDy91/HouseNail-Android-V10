@@ -51,6 +51,32 @@ internal data class R102LiveVersion(val epoch: String, val values: List<Long>, v
     }
 }
 
+// Transport open is not proof of a functioning realtime stream. A valid
+// protocol frame extends the handshake deadline to the original hard lease.
+internal class R108RealtimeLease {
+    private var deadline = 0L
+    private var hardDeadline = 0L
+    var verified = false
+        private set
+    fun connecting(now: Long) {
+        verified = false
+        hardDeadline = 0L
+        deadline = now + 15_000L
+    }
+    fun opened(now: Long) {
+        verified = false
+        hardDeadline = now + 100_000L
+        deadline = now + 8_000L
+    }
+    fun validFrame() {
+        if (verified || hardDeadline == 0L) return
+        verified = true
+        deadline = hardDeadline
+    }
+    fun expired(now: Long): Boolean = now >= deadline
+    fun reset() { verified = false; deadline = 0L; hardDeadline = 0L }
+}
+
 /** Single, foreground-only socket. All callback state is synchronized; no database
  *  requests occur here. Reconnects retain the cursor only within one auth epoch. */
 internal class R102ManagerLive : AutoCloseable {
@@ -60,12 +86,11 @@ internal class R102ManagerLive : AutoCloseable {
     private var socket: WebSocket? = null
     private var authEpoch: Long? = null
     private var authCookie: String? = null
-    private var lease = 0L
+    private val liveLease = R108RealtimeLease()
     private var next = 0L
     private var failures = 0
     private var pending = false
     private var closed = false
-    private var transportOpened = false
 
     @Synchronized fun tick(ticket: HNNativeSession.Ticket?) {
         if (closed) return
@@ -84,15 +109,15 @@ internal class R102ManagerLive : AutoCloseable {
             retire(); gate.reset(); authCookie = ticket.cookie; pending = true
             failures = 0; next = 0L
         }
-        if (socket != null && now >= lease) {
-            val opened = transportOpened
+        if (socket != null && liveLease.expired(now)) {
+            val opened = liveLease.verified
             retire()
             next = now + (if (opened) 1000L else failureDelay())
         }
         if (socket != null || now < next) return
         val req = Request.Builder().url("wss://housenail.sk/api/admin/live?stream=1")
             .header("Origin", "https://housenail.sk").header("Cookie", ticket.cookie).build()
-        lease = now + 15_000L
+        liveLease.connecting(now)
         socket = http.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) = opened(webSocket)
             override fun onMessage(webSocket: WebSocket, text: String) = message(webSocket, text)
@@ -109,25 +134,30 @@ internal class R102ManagerLive : AutoCloseable {
         failures = minOf(6, failures + 1)
         return delay
     }
-    private fun retire() { val old = socket; socket = null; transportOpened = false; old?.cancel() }
+    private fun retire() { val old = socket; socket = null; liveLease.reset(); old?.cancel() }
     @Synchronized private fun opened(ws: WebSocket) {
         if (ws !== socket || closed) { ws.cancel(); return }
-        lease = SystemClock.elapsedRealtime() + 100_000L
-        transportOpened = true
+        val now = SystemClock.elapsedRealtime()
+        if (liveLease.expired(now)) {
+            retire(); next = now + failureDelay(); return
+        }
+        liveLease.opened(now)
     }
     @Synchronized private fun message(ws: WebSocket, raw: String) {
-        if (closed || ws !== socket || raw.length > 256) return
-        if (raw == "refresh") { failures = 0; pending = true; return }
+        if (closed || ws !== socket || raw.length > 256 ||
+            liveLease.expired(SystemClock.elapsedRealtime())) return
+        if (raw == "refresh") { liveLease.validFrame(); failures = 0; pending = true; return }
         val value = runCatching { JSONObject(raw) }.getOrNull() ?: return
         val type = value.opt("type") as? String ?: return
         val cursor = value.opt("cursor") as? String ?: return
         if (!gate.valid(type, cursor)) return
+        liveLease.validFrame()
         failures = 0
         if (gate.accept(type, cursor)) pending = true
     }
     @Synchronized private fun ended(ws: WebSocket) {
         if (ws !== socket) return
-        socket = null; transportOpened = false
+        socket = null; liveLease.reset()
         next = SystemClock.elapsedRealtime() + failureDelay()
     }
     @Synchronized fun consumeHint(): Boolean {
