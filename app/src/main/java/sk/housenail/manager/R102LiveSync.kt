@@ -10,6 +10,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import kotlin.random.Random
 
 /** An opaque change hint, never a permission or a verified business record. */
 internal class R102CursorGate {
@@ -95,7 +96,7 @@ internal class R102ManagerLive : AutoCloseable {
     @Synchronized fun tick(ticket: HNNativeSession.Ticket?) {
         if (closed) return
         val now = SystemClock.elapsedRealtime()
-        if (ticket == null || !HNNativeSession.isCurrent(ticket)) {
+        if (ticket == null || !HNNativeSession.isCurrentCookie(ticket)) {
             retire()
             gate.reset(); authEpoch = null; authCookie = null; pending = false
             failures = 0; next = 0L
@@ -120,7 +121,7 @@ internal class R102ManagerLive : AutoCloseable {
         liveLease.connecting(now)
         socket = http.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) = opened(webSocket)
-            override fun onMessage(webSocket: WebSocket, text: String) = message(webSocket, text)
+            override fun onMessage(webSocket: WebSocket, text: String) = message(webSocket, text, ticket)
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 ended(webSocket); webSocket.close(1000, null)
             }
@@ -130,9 +131,9 @@ internal class R102ManagerLive : AutoCloseable {
     }
 
     private fun failureDelay(): Long {
-        val delay = minOf(300_000L, 10_000L * (1L shl minOf(failures, 5)))
         failures = minOf(6, failures + 1)
-        return delay
+        val ceiling = minOf(300_000L, 10_000L * (1L shl (failures - 1)))
+        return ceiling - Random.nextLong(ceiling / 5 + 1)
     }
     private fun retire() { val old = socket; socket = null; liveLease.reset(); old?.cancel() }
     @Synchronized private fun opened(ws: WebSocket) {
@@ -143,9 +144,13 @@ internal class R102ManagerLive : AutoCloseable {
         }
         liveLease.opened(now)
     }
-    @Synchronized private fun message(ws: WebSocket, raw: String) {
+    @Synchronized private fun message(ws: WebSocket, raw: String, ticket: HNNativeSession.Ticket) {
         if (closed || ws !== socket || raw.length > 256 ||
             liveLease.expired(SystemClock.elapsedRealtime())) return
+        if (!HNNativeSession.isCurrentCookie(ticket)) {
+            retire()
+            return
+        }
         if (raw == "refresh") { liveLease.validFrame(); failures = 0; pending = true; return }
         val value = runCatching { JSONObject(raw) }.getOrNull() ?: return
         val type = value.opt("type") as? String ?: return
