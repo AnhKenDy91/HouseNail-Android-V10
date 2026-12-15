@@ -47,9 +47,32 @@ internal object R93HealthPolicy {
         "orphanPhoneAccount" to "Liên kết số điện thoại","ambiguousPhone" to "Số điện thoại trùng",
         "orphanCompletion" to "Lịch hoàn thành","contradictoryAttendance" to "Trạng thái đến làm",
         "orphanServiceLink" to "Liên kết lượt phục vụ","notificationPayload" to "Dữ liệu thông báo","invalidBooking" to "Ngày giờ lịch hẹn")
-    private fun JSONObject.integer(key:String):Int{
-        val value=get(key) as? Number?:error("Invalid health count")
+    private fun checkedCount(raw:Any?):Int{
+        val value=raw as? Number?:error("Invalid health count")
         val n=value.toInt();require(value.toDouble()==n.toDouble()&&n>=0);return n
+    }
+    private fun JSONObject.integer(key:String):Int=checkedCount(get(key))
+    private fun JSONObject.countReader():(String)->Any?={key->if(isNull(key))null else get(key)}
+    // Validate the full R92 counter contract, including fields not currently
+    // displayed by the APK. Missing legacy objects remain unknown, but an
+    // object that is present must satisfy the same required counters as IPA.
+    internal fun validateHealthCounters(
+        performance:(String)->Any?,
+        metrics:(String)->Any?,
+        cache:(String)->Any?,
+        queue:((String)->Any?)?,
+        receipts:((String)->Any?)?
+    ){
+        fun validate(read:(String)->Any?,required:List<String>,optional:List<String> = emptyList()){
+            required.forEach{checkedCount(read(it))}
+            optional.forEach{read(it)?.let{value->checkedCount(value)}}
+        }
+        validate(performance,listOf("indexCount","indexExpected"))
+        validate(metrics,listOf("windowMinutes","requests","serverErrors","slowRequests","overflow"),
+            listOf("p50UpperMs","p95UpperMs"))
+        validate(cache,emptyList(),listOf("entries","unexpired"))
+        queue?.let{validate(it,listOf("pending","due","failed","uncertain"),listOf("oldestDueAgeSeconds"))}
+        receipts?.let{validate(it,listOf("staleSending","uncertainReceipts","failedReceipts"),listOf("expiredLeases"))}
     }
     private fun JSONObject.flag(key:String)=get(key) as? Boolean?:error("Invalid health flag")
     private fun JSONObject.optionalInt(key:String):Int?=if(isNull(key))null else integer(key)
@@ -90,6 +113,10 @@ internal object R93HealthPolicy {
         require(metrics.getString("scope")=="worker-isolate")
         val queue=if(perf.isNull("queue"))null else perf.getJSONObject("queue")
         val receipts=if(j.isNull("notificationReceipts"))null else j.getJSONObject("notificationReceipts")
+        validateHealthCounters(perf.countReader(),metrics.countReader(),cache.countReader(),
+            queue?.countReader(),receipts?.countReader())
+        history.flag("legacyFallback")
+        j.flag("structuredLogsEnabled")
         val count=perf.integer("indexCount");val expected=perf.integer("indexExpected")
         val window=metrics.integer("windowMinutes")
         val diagnostics=j.optJSONObject("systemDiagnostics")?.takeIf{it.opt("protocol")==1}
@@ -121,8 +148,8 @@ internal object R93HealthPolicy {
                 "Chờ xử lý" to number(queue?.integer("pending")),"Đến hạn" to number(queue?.integer("due")),
                 "Tác vụ lỗi" to number(queue?.integer("failed")),"Tác vụ chưa rõ kết quả" to number(queue?.integer("uncertain")),
                 "Biên nhận treo" to number(receipts?.integer("staleSending")),
-                "Biên nhận chưa rõ" to number(receipts?.optionalInt("uncertainReceipts")),
-                "Biên nhận lỗi" to number(receipts?.optionalInt("failedReceipts")),
+                "Biên nhận chưa rõ" to number(receipts?.integer("uncertainReceipts")),
+                "Biên nhận lỗi" to number(receipts?.integer("failedReceipts")),
                 "Lease hết hạn" to number(receipts?.optionalInt("expiredLeases"))),
                 "Tác vụ và biên nhận là hai loại số liệu, không cộng chung. Biên nhận không chứng minh thiết bị đã nhận thông báo; không tự gửi lại tác vụ chưa rõ kết quả."),
             Section("Hiệu năng · $window phút",listOf(
