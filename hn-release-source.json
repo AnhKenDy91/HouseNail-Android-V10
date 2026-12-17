@@ -3,9 +3,9 @@
   "component": "manager-android",
   "repository": "AnhKenDy91/HouseNail-Android-V10",
   "branch": "integration/android-150-r93-parity-qa",
-  "baseCommit": "b2c561409b18c3667b425a994982a59d008a8593",
-  "version": "21.10.159-qa",
-  "versionCode": 159,
+  "baseCommit": "c9a34d44371a49a9014e902ef061d12aeceabcd2",
+  "version": "21.10.160-qa",
+  "versionCode": 160,
   "versionFile": "app/build.gradle.kts",
   "requiredFiles": [
     "app/src/main/java/sk/housenail/manager/R102LiveSync.kt",
@@ -51,11 +51,11 @@
     "app/src/main/java/sk/housenail/manager/R93OverviewScreen.kt",
     "app/src/test/java/sk/housenail/manager/R158UsagePageTest.kt"
   ],
-  "releaseStatus": "R108.24 QA: revision-aware booking authority, scoped member writes, mirrored encrypted recovery, completion reconciliation and live owner platform lists; native build and device validation required",
+  "releaseStatus": "R108.24 QA: serialize booking and card actions across views; finish booking writes in activity scope; validate exact confirmation snapshots and account session; native build and device validation required",
   "parityReference": {
     "repository": "AnhKenDy1991/HouseNailManager-V3",
-    "commit": "65111010529ca7b70841cebe797f2cfbdf839e1c",
-    "version": "21.10.159",
+    "commit": "a1b5a7b9fbd927b95aaa40f10f568e3ff152ed05",
+    "version": "21.10.160",
     "reference": "Booking contract alignment target; not proof of complete feature or visual parity"
   }
 }

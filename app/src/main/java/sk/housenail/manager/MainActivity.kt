@@ -842,7 +842,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun mutateMember(action: String, args: JSONArray, success: String, expectedSession: String, returnToList: Boolean = false) {
-        if (expectedSession != r93Session || !authenticated || !deviceUnlocked || staffAccount || actionLoading || validatedCalendarNetwork() == null) return
+        if (expectedSession != r93Session || !authenticated || !deviceUnlocked || staffAccount || actionLoading || editorBusy || bookingReviewBusy || validatedCalendarNetwork() == null) return
         val ticket = runCatching { HNNativeSession.current() }.getOrElse { openLogin(); return }
         val identity = HNNativeSession.verifiedScope(ticket) ?: return
         if (!identity.startsWith("owner\n")) return
@@ -939,11 +939,13 @@ class MainActivity : ComponentActivity() {
         reloadDay()
     }
 
-    private fun mutate(action: String, args: JSONArray, success: String) {
+    private fun mutate(action: String, args: JSONArray, success: String, snapshot: JSONObject, expectedSession: String) {
+        if (expectedSession != r93Session) return
         val booking=selectedBooking ?: return
+        if (booking.toString() != snapshot.toString()) { toast("Lịch đã thay đổi. Hãy xác nhận lại."); return }
         val ticket=dayConfirmedTicket
         val version = HNBookingContractR10824.nonnegativeInt(booking.opt("version"))
-        if(actionLoading||ticket==null||version==null||!currentBooking(booking)||args.optString(0)!=booking.optString("id")){
+        if(actionLoading||editorBusy||bookingReviewBusy||ticket==null||version==null||!currentBooking(booking)||args.optString(0)!=booking.optString("id")){
             toast("Hãy đồng bộ lịch trước khi thao tác.");return
         }
         val cancel = action == "adminEdit" && args.optString(1) == "cancel"
@@ -978,7 +980,7 @@ class MainActivity : ComponentActivity() {
                 withContext(Dispatchers.Main) {
                     if(session!=r93Session||!HNNativeSession.isCurrent(ticket))return@withContext
                     toast(success)
-                    selectedBooking = null
+                    if (selectedBooking?.optString("id") == booking.optString("id")) selectedBooking = null
                     if (cancel) publishScheduleReceipt(row, booking.optString("date"))
                     else publishAttendanceRow(requireNotNull(row))
                 }
@@ -2075,7 +2077,7 @@ class MainActivity : ComponentActivity() {
         val moving = editorMoving
         val name = HNBookingContractR10824.trim(editorName)
         val phone = HNBookingContractR10824.trim(editorPhone)
-        if (editorBusy || editorNeedsVerification || editorSlotsBusy || editorTime !in editorSlots) return
+        if (!authenticated || !deviceUnlocked || actionLoading || bookingReviewBusy || editorBusy || editorNeedsVerification || editorSlotsBusy || editorTime !in editorSlots) return
         val minutes = editorServices.firstOrNull { it.optString("id") == editorServiceId }?.optInt("minutes") ?: 0
         if (!editorSlotsCurrent() ||
             editorTime !in R93ParityPolicy.validSlots(editorDate, listOf(editorTime), LocalDateTime.now(zone))) {
@@ -2194,7 +2196,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         val slotsFresh = editorSlotsCurrent(slotClock)
-        val canSave = !editorBusy && !editorNeedsVerification && !editorSlotsBusy && slotsFresh &&
+        val canSave = !actionLoading && !bookingReviewBusy && !editorBusy && !editorNeedsVerification && !editorSlotsBusy && slotsFresh &&
             editorTime in editorSlots &&
             (moving != null || (editorName.trim().length >= 2 && normalizePhone(editorPhone) != null))
         Dialog(onDismissRequest = { if (!editorBusy) editorOpen = false },
@@ -2494,8 +2496,9 @@ class MainActivity : ComponentActivity() {
         var confirmBookingReward by remember(id, version, revision, receipt) { mutableStateOf(false) }
         var confirmUndoAttendance by remember(id, version, revision, receipt) { mutableStateOf(false) }
         var showAssignment by remember(id,r93Session) { mutableStateOf(false) }
-        var updating by remember(id) { mutableStateOf(false) }
-        val bookingScope = rememberCoroutineScope()
+        var updating by remember(id,r93Session) { mutableStateOf(false) }
+        val detailSession = r93Session
+        val writeBusy = updating || actionLoading || editorBusy || bookingReviewBusy
         val canAct=guarded&&dayFresh&&currentBooking(b)
         if(!canAct){
             // Preserve a separate read-only view; never render old operation or reward controls.
@@ -2522,9 +2525,9 @@ class MainActivity : ComponentActivity() {
         )
         fun saveStage(next: String) {
             val ticket=dayConfirmedTicket ?: return
-            if (updating || actionLoading || !guarded || revision < 0 || !currentBooking(b)) return
-            updating = true
-            bookingScope.launch {
+            if (detailSession != r93Session || updating || actionLoading || editorBusy || bookingReviewBusy || !guarded || revision < 0 || !currentBooking(b)) return
+            updating = true; actionLoading = true
+            lifecycleScope.launch {
                 try {
                     val fields = JSONObject().put("id", b.optString("id"))
                         .put("revision", revision).put("stage", next)
@@ -2535,29 +2538,34 @@ class MainActivity : ComponentActivity() {
                     check(result.opt("id") == id && result.opt("stage") == next &&
                         confirmedRevision != null && confirmedRevision > revision)
                     val updated = withContext(Dispatchers.IO) { verifiedAttendanceRow(ticket, b, result.optJSONObject("booking")) }
-                    check(HNNativeSession.isCurrent(ticket) && updated.opt("serviceStage") == next &&
+                    if (detailSession != r93Session || !authenticated || !HNNativeSession.isCurrent(ticket)) return@launch
+                    check(updated.opt("serviceStage") == next &&
                         (HNBookingContractR10824.nonnegativeInt(updated.opt("operationRevision")) ?: -1) >= confirmedRevision)
                     publishAttendanceRow(updated)
                     toast("Đã đồng bộ trạng thái: " + when (next) {
                         "arrived" -> "Đã đến"; "serving" -> "Đang phục vụ"; else -> "Đang chờ"
                     })
                 } catch (_: ApiClient.AuthException) {
-                    openLogin()
+                    if (detailSession == r93Session && authenticated) openLogin()
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    toast("Chưa xác nhận được trạng thái. Tải lại lịch trước khi thử lại.")
-                    invalidateDayAuthority();reloadDay()
-                } finally { updating = false }
+                    if (detailSession == r93Session && authenticated) {
+                        toast("Chưa xác nhận được trạng thái. Tải lại lịch trước khi thử lại.")
+                        invalidateDayAuthority();invalidateReportAuthority();eventRevisionR102++;reloadDay()
+                    }
+                } finally {
+                    if (detailSession == r93Session) { updating = false; actionLoading = false }
+                }
             }
         }
         fun complete(reward: Boolean, reconcile: Boolean = false) {
             val ticket=dayConfirmedTicket ?: return
             val eligible = HNBookingContractR10824.eligibleCompletion(b.completed(), b.optString("status") == "cancelled", b.noShow(),
                 HNBookingContractR10824.nonnegativeInt(b.opt("loyaltyPointsAwarded")), started, matchesCalendarFilter(b, "Cần phục vụ"), reconcile)
-            if (updating || actionLoading || !guarded || !currentBooking(b) || !eligible) return
-            updating = true
-            bookingScope.launch {
+            if (detailSession != r93Session || updating || actionLoading || editorBusy || bookingReviewBusy || !guarded || !currentBooking(b) || !eligible) return
+            updating = true; actionLoading = true
+            lifecycleScope.launch {
                 try {
                     val options = JSONObject().put("reconcile", reconcile).put("rewardConfirmed", reward)
                     options.put("expectedVersion", version).put("requireRewardToken", true)
@@ -2572,6 +2580,7 @@ class MainActivity : ComponentActivity() {
                         val token = result.opt("rewardToken") as? String
                         check(HNBookingContractR10824.validReward(result.optString("id"), id, confirmation,
                             points, result.optString("loyaltyStatus"), token))
+                        if (detailSession != r93Session || !authenticated || !HNNativeSession.isCurrent(ticket)) return@launch
                         rewardToken = token
                         rewardReconcile = reconcile
                         confirmBookingReward = true
@@ -2583,7 +2592,7 @@ class MainActivity : ComponentActivity() {
                         check(updated.completed() && !updated.noShow() &&
                             updated.opt("completedAt") == result.opt("completedAt") &&
                             (HNBookingContractR10824.nonnegativeInt(updated.opt("loyaltyPointsAwarded")) ?: 0) >= (points ?: 0))
-                        check(HNNativeSession.isCurrent(ticket))
+                        if (detailSession != r93Session || !authenticated || !HNNativeSession.isCurrent(ticket)) return@launch
                         publishAttendanceRow(updated)
                         memberRefresh++
                         toast(if ((points ?: 0) > 0) {
@@ -2591,13 +2600,17 @@ class MainActivity : ComponentActivity() {
                         } else "Đã hoàn thành · Chưa cộng điểm.")
                     }
                 } catch (_: ApiClient.AuthException) {
-                    openLogin()
+                    if (detailSession == r93Session && authenticated) openLogin()
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    toast("Chưa xác nhận được hoàn thành lịch. Kiểm tra lại trước khi thử.")
-                    invalidateDayAuthority();reloadDay()
-                } finally { updating = false }
+                    if (detailSession == r93Session && authenticated) {
+                        toast("Chưa xác nhận được hoàn thành lịch. Kiểm tra lại trước khi thử.")
+                        invalidateDayAuthority();invalidateReportAuthority();eventRevisionR102++;reloadDay()
+                    }
+                } finally {
+                    if (detailSession == r93Session) { updating = false; actionLoading = false }
+                }
             }
         }
         val ended = runCatching {
@@ -2643,15 +2656,15 @@ class MainActivity : ComponentActivity() {
                     Text("Phân công nhân viên",fontWeight=FontWeight.SemiBold,color=p.ink)
                     val count=b.optJSONArray("staffIds")?.length()
                     Text(if(count==null)"Chưa xác minh danh sách" else if(count==0)"Chưa phân công" else "$count nhân viên đã phân công",fontSize=13.sp,color=p.secondary)
-                    OutlinedButton(onClick={showAssignment=true},enabled=!updating&&!loading,modifier=Modifier.fillMaxWidth()){Text("Chọn nhân viên")}
+                    OutlinedButton(onClick={showAssignment=true},enabled=!writeBusy&&!loading,modifier=Modifier.fillMaxWidth()){Text("Chọn nhân viên")}
                 }
             }
             if (b.completed() && b.optString("status") != "cancelled" && !b.noShow() &&
                 HNBookingContractR10824.nonnegativeInt(b.opt("loyaltyPointsAwarded")) == 0) item {
                 VIPPanel(p) {
                     Text("Tích điểm còn thiếu", fontWeight=FontWeight.SemiBold, color=p.ink)
-                    OutlinedButton(onClick={confirmReconcile=true},enabled=!updating&&!actionLoading){Text("Ghi bù 1 lượt vào thẻ của khách")}
-                    if(!staffAccount) OutlinedButton(onClick={confirmUndoAttendance=true},enabled=!updating&&!actionLoading &&
+                    OutlinedButton(onClick={confirmReconcile=true},enabled=!writeBusy){Text("Ghi bù 1 lượt vào thẻ của khách")}
+                    if(!staffAccount) OutlinedButton(onClick={confirmUndoAttendance=true},enabled=!writeBusy &&
                         !b.optString("completedAt").isBlank() && !b.isNull("completedAt")) {Text("Hoàn tác xác nhận đã đến")}
                 }
             }
@@ -2662,23 +2675,23 @@ class MainActivity : ComponentActivity() {
                     if (!b.noShow()) {
                         when (stage) {
                             "arrived" -> {
-                                TextButton(onClick = { saveStage("pending") }, enabled = !updating) { Text("Về Chờ") }
-                                OutlinedButton(onClick = { saveStage("serving") }, enabled = !updating && started) { Text("Bắt đầu phục vụ") }
+                                TextButton(onClick = { saveStage("pending") }, enabled = !writeBusy) { Text("Về Chờ") }
+                                OutlinedButton(onClick = { saveStage("serving") }, enabled = !writeBusy && started) { Text("Bắt đầu phục vụ") }
                             }
-                            "serving" -> TextButton(onClick = { saveStage("arrived") }, enabled = !updating) { Text("Về Đã đến") }
-                            else -> OutlinedButton(onClick = { saveStage("arrived") }, enabled = !updating && date != null && date <= today) { Text("Đã đến") }
+                            "serving" -> TextButton(onClick = { saveStage("arrived") }, enabled = !writeBusy) { Text("Về Đã đến") }
+                            else -> OutlinedButton(onClick = { saveStage("arrived") }, enabled = !writeBusy && date != null && date <= today) { Text("Đã đến") }
                         }
-                        Button(onClick = { confirmComplete = true }, enabled = !updating && started) {
+                        Button(onClick = { confirmComplete = true }, enabled = !writeBusy && started) {
                             Text("Hoàn thành lịch")
                         }
                     }
-                    if (bookingCategory(b) == "Đang chờ") TextButton(onClick={openBookingEditor(b)}) { Text("Đổi ngày / giờ") }
-                    TextButton(onClick={confirmOutcome=true}, enabled=!updating && (b.noShow() || (ended && stage == "pending"))) {
+                    if (bookingCategory(b) == "Đang chờ") TextButton(onClick={openBookingEditor(b)},enabled=!writeBusy) { Text("Đổi ngày / giờ") }
+                    TextButton(onClick={confirmOutcome=true}, enabled=!writeBusy && (b.noShow() || (ended && stage == "pending"))) {
                         Text(if(b.noShow()) "Bỏ đánh dấu không đến" else "Đánh dấu khách không đến")
                     }
                     if(!ended) Text("Chỉ đánh dấu không đến sau khi giờ hẹn kết thúc.",
                         color=p.secondary,fontSize=12.sp)
-                    if (bookingCategory(b) == "Đang chờ") TextButton(onClick={confirmCancel=true}) {
+                    if (bookingCategory(b) == "Đang chờ") TextButton(onClick={confirmCancel=true},enabled=!writeBusy) {
                         Text("Hủy lịch hẹn",color=MaterialTheme.colorScheme.error)
                     }
                 }
@@ -2693,7 +2706,7 @@ class MainActivity : ComponentActivity() {
                 confirmUndoAttendance = false
                 val args = JSONArray().put(id)
                 args.put(JSONObject().put("version", version).put("completedAt", b.getString("completedAt")))
-                mutate("adminUndoAttendance", args, "Đã hoàn tác xác nhận đã đến.")
+                mutate("adminUndoAttendance", args, "Đã hoàn tác xác nhận đã đến.", b, detailSession)
             }) { Text("Hoàn tác") } },
             dismissButton = { TextButton(onClick = { confirmUndoAttendance = false }) { Text("Quay lại") } }
         )
@@ -2708,7 +2721,7 @@ class MainActivity : ComponentActivity() {
             onDismissRequest={confirmReconcile=false},
             title={Text("Ghi bù một lượt cho lịch này?")},
             text={Text("Máy chủ kiểm tra đúng lịch, thẻ hợp lệ và chống cộng điểm trùng.")},
-            confirmButton={TextButton(onClick={confirmReconcile=false;complete(false,true)},enabled=!updating&&!actionLoading){Text("Kiểm tra và ghi bù")}},
+            confirmButton={TextButton(onClick={confirmReconcile=false;complete(false,true)},enabled=!writeBusy){Text("Kiểm tra và ghi bù")}},
             dismissButton={TextButton(onClick={confirmReconcile=false}){Text("Quay lại")}}
         )
         if (confirmBookingReward) AlertDialog(
@@ -2729,7 +2742,7 @@ class MainActivity : ComponentActivity() {
                     reloadDay()
                 } else {
                     mutate("adminEdit", JSONArray().put(b.optString("id")).put("cancel")
-                        .put(JSONObject.NULL).put(JSONObject.NULL).put(version), "Đã hủy lịch hẹn.")
+                        .put(JSONObject.NULL).put(JSONObject.NULL).put(version), "Đã hủy lịch hẹn.", b, detailSession)
                 }
             }){Text("Xác nhận hủy",color=MaterialTheme.colorScheme.error)}},
             dismissButton={TextButton(onClick={confirmCancel=false}){Text("Không")}})
@@ -2740,7 +2753,7 @@ class MainActivity : ComponentActivity() {
                 confirmOutcome=false
                 val args = JSONArray().put(id).put(if (b.noShow()) JSONObject.NULL else "no_show")
                 args.put(JSONObject().put("version", version).put("outcomeAt", b.opt("outcomeAt") ?: JSONObject.NULL))
-                mutate("adminSetBookingOutcome",args,"Đã cập nhật trạng thái khách.")
+                mutate("adminSetBookingOutcome",args,"Đã cập nhật trạng thái khách.", b, detailSession)
             }){Text("Xác nhận")}},
             dismissButton={TextButton(onClick={confirmOutcome=false}){Text("Đóng")}})
     }
