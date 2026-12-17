@@ -94,6 +94,10 @@ final class ApiClient {
         return callInternal(action,args,true,expected,null);
     }
 
+    static class BookingRejected extends Exception {
+        BookingRejected(String message) { super(message); }
+    }
+
     static class ReportWarmingException extends Exception {
         ReportWarmingException(String message) { super(message); }
     }
@@ -131,6 +135,11 @@ final class ApiClient {
         try {
             conn.setRequestProperty("Cookie", ticket.cookie);
             JSONObject payload = new JSONObject().put("action",action).put("args",actual);
+            if ("adminBookingCreateReceipt".equals(action)) {
+                String prefix = "__Host-HNAdmin=";
+                if (!ticket.cookie.startsWith(prefix)) throw new AuthException();
+                payload.put("expectedManagementScope", HNBookingContractR10824.managementScope(ticket.cookie.substring(prefix.length())));
+            }
             if (cache != null) payload.put("readCache", new JSONObject().put("version",1)
                 .put("known",cache.version == null ? JSONObject.NULL : cache.version));
             if(tags!=null)payload.put("smartSync",new JSONObject().put("version",1).put("known",tags));
@@ -149,6 +158,10 @@ final class ApiClient {
                 if(tags!=null&&HNCoreReadPolicyR105.optionalProtocolRejected(action,code,
                     envelope.optString("code",""),reason)) throw new OptionalReadRejected();
                 String errorCode=envelope.optString("code","");
+                if ("adminCreateBooking".equals(action) && Boolean.FALSE.equals(envelope.opt("ok")) &&
+                    "SERVICE_DURATION_CHANGED".equals(errorCode) &&
+                    ((code>=200 && code<300)||code==400||code==409||code==422))
+                    throw new BookingRejected(reason);
                 if(Arrays.asList("adminBusinessReportBundle","adminReportOverviewCompare").contains(action)&&
                     R105ReportRetry.INSTANCE.permits(errorCode,code))throw new ReportWarmingException(reason);
                 if(errorCode.equals("PAPER_OPERATION_FAILED")){

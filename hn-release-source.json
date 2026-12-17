@@ -3,9 +3,9 @@
   "component": "manager-android",
   "repository": "AnhKenDy91/HouseNail-Android-V10",
   "branch": "integration/android-150-r93-parity-qa",
-  "baseCommit": "160ed45c9e5edb1c139eedf65346f4432a5c2895",
-  "version": "21.10.155-qa",
-  "versionCode": 155,
+  "baseCommit": "610468b6c0777a904eef5ed88cc337b7918ddf40",
+  "version": "21.10.157-qa",
+  "versionCode": 157,
   "versionFile": "app/build.gradle.kts",
   "requiredFiles": [
     "app/src/main/java/sk/housenail/manager/R102LiveSync.kt",
@@ -42,13 +42,16 @@
     "app/src/main/java/sk/housenail/manager/R107OfflineMember.kt",
     "app/src/test/java/sk/housenail/manager/R107OfflineCatalogTest.java",
     "app/src/main/java/sk/housenail/manager/R107ParityGuard.java",
-    "app/src/test/java/sk/housenail/manager/R107ParityGuardTest.java"
+    "app/src/test/java/sk/housenail/manager/R107ParityGuardTest.java",
+    "app/src/main/java/sk/housenail/manager/HNBookingContractR10824.kt",
+    "app/src/main/java/sk/housenail/manager/HNBookingJournalR10824.kt",
+    "app/src/test/java/sk/housenail/manager/HNBookingContractR10824Test.kt"
   ],
-  "releaseStatus": "R108.14 QA candidate; scoped service recovery, platform usage report and source checks; native Android build and device validation required",
+  "releaseStatus": "R108.24 QA candidate; guarded booking writes, scoped receipt, durable recovery and service catalog reload; native Android build and device validation required",
   "parityReference": {
     "repository": "AnhKenDy1991/HouseNailManager-V3",
-    "commit": "94ed4abd4b840f5ae88de94ae44fedd73c6c1fd8",
-    "version": "21.10.155",
-    "reference": "iOS sync behavior target, not proof of complete feature or visual parity"
+    "commit": "4f1394725c0b2f6f3c997fb5bee9506f3142e0eb",
+    "version": "21.10.157",
+    "reference": "Booking contract alignment target; not proof of complete feature or visual parity"
   }
 }
