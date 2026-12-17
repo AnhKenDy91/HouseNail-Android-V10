@@ -264,8 +264,13 @@ class MainActivity : ComponentActivity() {
     private var editorBusy by mutableStateOf(false)
     private var editorSlotsBusy by mutableStateOf(false)
     private var editorCatalogBusy by mutableStateOf(false)
-    private var editorSlotsEpoch = -1L
-    private var editorSlotsCheckedAt = -1L
+    private var editorSlotsEpoch by mutableLongStateOf(-1L)
+    private var editorSlotsRevision by mutableLongStateOf(-1L)
+    private var editorSlotsCheckedAt by mutableLongStateOf(-1L)
+    private var editorReadAttempt = -1L
+    private var editorCatalogEpoch = -1L
+    private var editorCatalogRevision = -1L
+    private var editorCatalogCheckedAt = -1L
     private var editorError by mutableStateOf("")
     private var editorRequestId = UUID.randomUUID().toString()
     private var editorRequestGeneration = 0
@@ -439,7 +444,7 @@ class MainActivity : ComponentActivity() {
 
     // The verified schedule receipt is a display update, never a new edit authority.
     private fun scheduleDisplay(snapshot: JSONObject?, receipt: JSONObject): JSONObject? = runCatching {
-        val source = receipt.optJSONObject("booking") ?: snapshot ?: return null
+        val source = receipt.optJSONObject("booking") ?: snapshot ?: return@runCatching null
         val row = JSONObject(source.toString())
         for (key in listOf("id", "date", "time", "endTime", "serviceId", "service", "guestCount", "status")) {
             if (receipt.has(key) && !receipt.isNull(key)) row.put(key, receipt.get(key))
@@ -1826,7 +1831,9 @@ class MainActivity : ComponentActivity() {
         editorGuests = moving?.optInt("guestCount", 1) ?: 1
         editorGuestLimit = 1
         editorCatalogBusy = false; editorSlotsBusy = false
-        editorSlotsEpoch = -1L; editorSlotsCheckedAt = -1L
+        editorSlotsEpoch = -1L; editorSlotsRevision = -1L; editorSlotsCheckedAt = -1L
+        editorReadAttempt = -1L
+        editorCatalogEpoch = -1L; editorCatalogRevision = -1L; editorCatalogCheckedAt = -1L
         editorNeedsVerification = false
         editorError = ""
         editorBusy = false
@@ -1836,12 +1843,17 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun loadEditorCatalog(force: Boolean = false) {
-        if (!editorOpen || editorBusy || editorNeedsVerification || editorMoving != null || editorServiceId.isNotBlank()) return
+        if (!editorOpen || !authenticated || !deviceUnlocked || editorBusy || editorNeedsVerification ||
+            editorMoving != null || editorServiceId.isNotBlank()) return
+        editorReadAttempt = android.os.SystemClock.elapsedRealtime()
         val generation = ++editorRequestGeneration
         val session = r93Session
         val epoch = calendarConnectionEpoch
-        editorCatalogBusy = true; editorSlotsBusy = false
-        editorError = ""
+        val revision = eventRevisionR102
+        val network = validatedCalendarNetwork()
+        editorCatalogBusy = false; editorSlotsBusy = false
+        if (network == null) { editorError = "Mất kết nối. Danh mục đã tải chỉ dùng để xem."; return }
+        editorCatalogBusy = true
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val ticket = HNNativeSession.current()
@@ -1850,10 +1862,13 @@ class MainActivity : ComponentActivity() {
                 val services = (0 until rows.length()).map { rows.getJSONObject(it) }
                 withContext(Dispatchers.Main) {
                     if (editorOpen && session == r93Session && generation == editorRequestGeneration &&
-                        epoch == calendarConnectionEpoch && HNNativeSession.isCurrent(ticket) && editorServiceId.isBlank()) {
-                        editorServices = services
+                        epoch == calendarConnectionEpoch && revision == eventRevisionR102 && network == validatedCalendarNetwork() &&
+                        HNNativeSession.isCurrent(ticket) && editorServiceId.isBlank()) {
+                        if (editorServices.map { it.toString() } != services.map { it.toString() }) editorServices = services
                         editorGuestLimit = guestLimit(config)
-                        if (services.isEmpty()) editorError = "Máy chủ chưa có dịch vụ nhận lịch. Có thể tải lại ngay tại đây."
+                        editorCatalogEpoch = epoch; editorCatalogRevision = revision
+                        editorCatalogCheckedAt = android.os.SystemClock.elapsedRealtime()
+                        editorError = if (services.isEmpty()) "Máy chủ chưa có dịch vụ nhận lịch. Có thể tải lại ngay tại đây." else ""
                     }
                 }
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
@@ -1872,9 +1887,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun editorSlotsCurrent(): Boolean = editorSlotsEpoch == calendarConnectionEpoch &&
-        editorSlotsCheckedAt >= 0L && android.os.SystemClock.elapsedRealtime() - editorSlotsCheckedAt in 0L..60_000L &&
+    private fun editorSlotsCurrent(now: Long = android.os.SystemClock.elapsedRealtime()): Boolean =
+        HNBookingContractR10824.slotProofCurrent(editorSlotsEpoch, calendarConnectionEpoch,
+            editorSlotsRevision, eventRevisionR102, editorSlotsCheckedAt, now) &&
         validatedCalendarNetwork() != null
+
+    private fun refreshEditorAvailability(force: Boolean = false) {
+        if (!editorOpen || editorBusy || editorNeedsVerification || editorSlotsBusy || editorCatalogBusy) return
+        if (editorServiceId.isBlank()) {
+            loadEditorCatalog(force = force)
+        } else {
+            val selected = editorTime.takeIf { it.isNotBlank() }
+            val minutes = editorServices.firstOrNull { it.optString("id") == editorServiceId }?.optInt("minutes")
+            loadEditorSlots(selected, minutes, forceCatalog = force, keepDisplay = true)
+        }
+    }
 
     private fun openAvailabilityBooking(date: LocalDate, service: String, guests: Int, time: String, minutes: Int) {
         if (!authenticated || !deviceUnlocked || actionLoading || date < LocalDate.now(zone)) return
@@ -1886,7 +1913,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun loadEditorSlots(prefillTime: String? = null, prefillMinutes: Int? = null) {
+    private fun loadEditorSlots(prefillTime: String? = null, prefillMinutes: Int? = null,
+                                forceCatalog: Boolean = false, keepDisplay: Boolean = false) {
+        if (!editorOpen || !authenticated || !deviceUnlocked || editorBusy || editorNeedsVerification) return
+        editorReadAttempt = android.os.SystemClock.elapsedRealtime()
         val gen = ++editorRequestGeneration
         val service = editorServiceId
         val day = editorDate.format(dayFmt)
@@ -1894,53 +1924,68 @@ class MainActivity : ComponentActivity() {
         val guests = editorGuests
         val session = r93Session
         val epoch = calendarConnectionEpoch
-        editorTime = ""
-        editorError = ""
-        editorSlots = emptyList()
-        editorSlotsEpoch = -1L; editorSlotsCheckedAt = -1L
-        editorCatalogBusy = false
-        if (service.isBlank()) { editorSlotsBusy = false; loadEditorCatalog(force = true); return }
+        val revision = eventRevisionR102
+        val network = validatedCalendarNetwork()
+        if (!keepDisplay) { editorTime = ""; editorSlots = emptyList(); editorError = "" }
+        editorSlotsEpoch = -1L; editorSlotsRevision = -1L; editorSlotsCheckedAt = -1L
+        editorCatalogBusy = false; editorSlotsBusy = false
+        if (service.isBlank()) { loadEditorCatalog(force = forceCatalog || editorServices.isEmpty()); return }
+        if (network == null) { editorError = "Mất kết nối. Giờ trống chưa được xác minh."; return }
+        val ticket = runCatching { HNNativeSession.current() }.getOrElse { openLogin(); return }
+        fun current(): Boolean = editorOpen && authenticated && deviceUnlocked && editorRequestGeneration == gen &&
+            session == r93Session && epoch == calendarConnectionEpoch && revision == eventRevisionR102 &&
+            network == validatedCalendarNetwork() && HNNativeSession.isCurrent(ticket)
         editorSlotsBusy = true
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                val ticket = HNNativeSession.current()
-                val config = R93SmartReads.catalog(api)
+                val config = R93SmartReads.catalog(api, force = forceCatalog)
                 val serviceRows = config.getJSONArray("services")
-                val freshServices = (0 until serviceRows.length()).mapNotNull { serviceRows.optJSONObject(it) }
+                val freshServices = (0 until serviceRows.length()).map { serviceRows.getJSONObject(it) }
                 val limit = guestLimit(config)
-                val current = withContext(Dispatchers.Main) {
-                    if (!editorOpen || editorRequestGeneration != gen || session != r93Session || epoch != calendarConnectionEpoch || !HNNativeSession.isCurrent(ticket)) false
+                val freshMinutes = freshServices.firstOrNull { it.optString("id") == service }?.optInt("minutes") ?: 0
+                val proceed = withContext(Dispatchers.Main) {
+                    if (!current()) false
                     else {
-                        editorServices = freshServices
+                        if (editorServices.map { it.toString() } != freshServices.map { it.toString() }) editorServices = freshServices
                         editorGuestLimit = limit
-                        if (movingId == null && guests > limit) {
-                            editorError = "Tiệm hiện nhận tối đa $limit khách mỗi lịch. Hãy chọn lại số khách."
-                            editorSlotsBusy = false
-                            false
-                        } else true
+                        editorCatalogEpoch = epoch; editorCatalogRevision = revision
+                        editorCatalogCheckedAt = android.os.SystemClock.elapsedRealtime()
+                        when {
+                            freshMinutes <= 0 -> {
+                                editorSlots = emptyList(); editorTime = ""
+                                if (movingId == null) editorServiceId = ""
+                                editorError = if (movingId == null) "Dịch vụ đã thay đổi. Chọn lại hoặc tải lại danh mục."
+                                    else "Dịch vụ của lịch không còn nhận đặt lịch. Kiểm tra cấu hình trước khi đổi giờ."
+                                false
+                            }
+                            movingId == null && guests > limit -> {
+                                editorSlots = emptyList(); editorTime = ""
+                                editorError = "Tiệm hiện nhận tối đa $limit khách mỗi lịch. Hãy chọn lại số khách."
+                                false
+                            }
+                            else -> true
+                        }
                     }
                 }
-                if (!current) return@launch
-                if (freshServices.none { it.optString("id") == service && it.optInt("minutes") > 0 }) {
-                    error("Dịch vụ đã thay đổi. Hãy chọn lại dịch vụ.")
-                }
+                if (!proceed) return@launch
                 val args = JSONArray().put(day).put(service)
                 if (movingId != null) args.put(JSONObject().put("bookingId", movingId))
                 else if (guests > 1) args.put(JSONObject().put("guestCount", guests))
                 val rows = api.callForSession(ticket, "adminAvailability", args).getJSONArray("_value")
                 val rawSlots = (0 until rows.length()).map { rows.get(it) as? String ?: error("Giờ không hợp lệ.") }
-                require(rawSlots.all { it.matches(Regex("(?:[01][0-9]|2[0-3]):[0-5][0-9]")) })
+                require(rawSlots.all(HNBookingContractR10824::validTime))
                 val slots = R93ParityPolicy.validSlots(LocalDate.parse(day), rawSlots, LocalDateTime.now(zone))
-                val freshMinutes = freshServices.first { it.optString("id") == service }.optInt("minutes")
                 withContext(Dispatchers.Main) {
-                    if (editorOpen && editorRequestGeneration == gen && session == r93Session &&
-                        epoch == calendarConnectionEpoch && HNNativeSession.isCurrent(ticket)) {
-                        editorSlots = slots
-                        editorSlotsEpoch = epoch; editorSlotsCheckedAt = android.os.SystemClock.elapsedRealtime()
-                        editorSlotsBusy = false
-                        if(prefillTime!=null) {
-                            if(prefillMinutes==freshMinutes && prefillTime in slots) editorTime=prefillTime
-                            else editorError="Khung giờ hoặc thời lượng đã thay đổi. Hãy chọn lại."
+                    if (current()) {
+                        if (editorSlots != slots) editorSlots = slots
+                        editorSlotsEpoch = epoch; editorSlotsRevision = revision
+                        editorSlotsCheckedAt = android.os.SystemClock.elapsedRealtime()
+                        if (prefillTime != null && prefillMinutes == freshMinutes && prefillTime in slots) {
+                            editorTime = prefillTime
+                            editorError = ""
+                        } else {
+                            editorTime = ""
+                            editorError = if (prefillTime != null) "Khung giờ hoặc thời lượng đã thay đổi. Hãy chọn lại." else ""
                         }
                     }
                 }
@@ -1949,9 +1994,7 @@ class MainActivity : ComponentActivity() {
                 withContext(Dispatchers.Main) { if (session == r93Session && editorRequestGeneration == gen) openLogin() }
             } catch (_: Exception) {
                 withContext(Dispatchers.Main) {
-                    if (editorOpen && session == r93Session && editorRequestGeneration == gen) {
-                        editorError = "Chưa tải được giờ trống. Hãy tải lại."
-                    }
+                    if (current()) editorError = "Chưa tải được dịch vụ hoặc giờ trống. Bấm tải lại để kiểm tra."
                 }
             } finally {
                 withContext(Dispatchers.Main) {
@@ -1967,7 +2010,10 @@ class MainActivity : ComponentActivity() {
         val phone = HNBookingContractR10824.trim(editorPhone)
         if (editorBusy || editorNeedsVerification || editorSlotsBusy || editorTime !in editorSlots) return
         val minutes = editorServices.firstOrNull { it.optString("id") == editorServiceId }?.optInt("minutes") ?: 0
-        if (!editorSlotsCurrent()) { editorError = "Giờ trống cần xác minh lại. Hãy tải lại trước khi lưu."; return }
+        if (!editorSlotsCurrent() ||
+            editorTime !in R93ParityPolicy.validSlots(editorDate, listOf(editorTime), LocalDateTime.now(zone))) {
+            refreshEditorAvailability(force = true); return
+        }
         if (moving != null && (HNBookingContractR10824.nonnegativeInt(moving.opt("version")) == null || !currentBooking(moving))) {
             editorError = "Hãy tải lại lịch trước khi đổi giờ."
             return
@@ -2036,7 +2082,8 @@ class MainActivity : ComponentActivity() {
                 withContext(Dispatchers.Main) {
                     if (session == r93Session && generation == editorRequestGeneration) {
                         editorRequestId = UUID.randomUUID().toString()
-                        loadEditorSlots()
+                        editorBusy = false
+                        loadEditorSlots(forceCatalog = true)
                         editorError = e.message ?: "Dịch vụ đã thay đổi. Chọn lại giờ."
                     }
                 }
@@ -2059,16 +2106,29 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun BookingEditor(p: Palette) {
         val moving = editorMoving
-        LaunchedEffect(editorOpen, r93Session, calendarConnectionEpoch, editorServiceId) {
-            if (editorOpen && !editorBusy && !editorNeedsVerification && validatedCalendarNetwork() != null &&
-                editorServiceId.isBlank() && editorServices.isEmpty()) {
-                while (editorOpen && !editorBusy && !editorNeedsVerification && editorServiceId.isBlank() && editorServices.isEmpty()) {
-                    delay(15_000L)
-                    if (!editorCatalogBusy && validatedCalendarNetwork() != null) loadEditorCatalog(force = true)
+        var slotClock by remember { mutableLongStateOf(android.os.SystemClock.elapsedRealtime()) }
+        LaunchedEffect(editorOpen, r93Session) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                while (editorOpen) {
+                    slotClock = android.os.SystemClock.elapsedRealtime()
+                    if (authenticated && deviceUnlocked && !editorBusy && !editorNeedsVerification &&
+                        !editorCatalogBusy && !editorSlotsBusy && validatedCalendarNetwork() != null) {
+                        val missingService = editorServiceId.isBlank()
+                        val checked = if (missingService) editorCatalogCheckedAt else editorSlotsCheckedAt
+                        val stale = if (missingService) editorCatalogEpoch != calendarConnectionEpoch ||
+                            editorCatalogRevision != eventRevisionR102 else !editorSlotsCurrent(slotClock)
+                        val due = checked < 0L || slotClock - checked >= 45_000L || stale
+                        val retryDelay = if (checked < 0L || editorServices.isEmpty()) 15_000L else 3_000L
+                        if (due && (editorReadAttempt < 0L || slotClock - editorReadAttempt >= retryDelay))
+                            refreshEditorAvailability(force = editorServices.isEmpty())
+                    }
+                    delay(1_000L)
                 }
             }
         }
-        val canSave = !editorBusy && !editorNeedsVerification && !editorSlotsBusy && editorTime in editorSlots &&
+        val slotsFresh = editorSlotsCurrent(slotClock)
+        val canSave = !editorBusy && !editorNeedsVerification && !editorSlotsBusy && slotsFresh &&
+            editorTime in editorSlots &&
             (moving != null || (editorName.trim().length >= 2 && normalizePhone(editorPhone) != null))
         Dialog(onDismissRequest = { if (!editorBusy) editorOpen = false },
             properties = DialogProperties(usePlatformDefaultWidth = false)) {
@@ -2096,8 +2156,8 @@ class MainActivity : ComponentActivity() {
                                 LinearProgressIndicator(Modifier.fillMaxWidth(), color = p.accent)
                             }
                             if (editorServices.isEmpty()) TextButton(
-                                onClick = { loadEditorCatalog(force = true) },
-                                enabled = !editorBusy && !editorCatalogBusy && !editorNeedsVerification
+                                onClick = { refreshEditorAvailability(force = true) },
+                                enabled = !editorBusy && !editorCatalogBusy && !editorSlotsBusy && !editorNeedsVerification
                             ) { Text("Tải lại dịch vụ") }
                             editorServices.forEach { service ->
                                 val id = service.optString("id")
@@ -2134,15 +2194,17 @@ class MainActivity : ComponentActivity() {
                         }
                         Text("Giờ trống từ website", color = p.secondary, fontSize = 12.sp)
                         if (editorSlotsBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                        if (editorSlots.isEmpty() && !editorSlotsBusy) Text("Chưa có giờ trống cho dịch vụ và ngày đã chọn.", fontSize = 12.sp, color = p.secondary)
+                        if (!slotsFresh && !editorSlotsBusy) Text("Giờ trống chưa xác minh · chỉ xem", fontSize = 12.sp, color = p.secondary)
+                        if (slotsFresh && editorSlots.isEmpty()) Text("Chưa có giờ trống cho dịch vụ và ngày đã chọn.", fontSize = 12.sp, color = p.secondary)
                         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                             editorSlots.forEach { slot ->
-                                FilterChip(selected = editorTime == slot, onClick = { editorTime = slot },
-                                    enabled = !editorBusy && !editorNeedsVerification, label = { Text(slot) })
+                                FilterChip(selected = editorTime == slot, onClick = { if (editorSlotsCurrent()) editorTime = slot },
+                                    enabled = slotsFresh && !editorBusy && !editorNeedsVerification, label = { Text(slot) })
                             }
                         }
-                        TextButton(onClick = { loadEditorSlots() }, enabled = !editorBusy && !editorNeedsVerification) { Text("Tải lại giờ trống") }
+                        TextButton(onClick = { refreshEditorAvailability(force = true) },
+                            enabled = !editorBusy && !editorNeedsVerification && !editorCatalogBusy && !editorSlotsBusy) { Text("Tải lại dịch vụ và giờ trống") }
                         if (moving == null) {
                             OutlinedTextField(editorName, { editorName = it }, enabled = !editorBusy && !editorNeedsVerification, label = { Text("Tên khách") },
                                 singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -2400,10 +2462,16 @@ class MainActivity : ComponentActivity() {
                     fields.put("expectedVersion", version)
                     val result = withContext(Dispatchers.IO) { api.callForSession(ticket,"adminOperationSave", JSONArray().put(fields)) }
                     check(HNNativeSession.isCurrent(ticket))
-                    if (result.optString("id") != b.optString("id") || result.optString("stage") != next) {
-                        toast("Máy chủ chưa xác nhận trạng thái mới.")
-                    }
-                    invalidateDayAuthority();reloadDay()
+                    val confirmedRevision = HNBookingContractR10824.nonnegativeInt(result.opt("revision"))
+                    check(result.opt("id") == id && result.opt("stage") == next &&
+                        confirmedRevision != null && confirmedRevision > revision)
+                    val updated = withContext(Dispatchers.IO) { verifiedAttendanceRow(ticket, b, result.optJSONObject("booking")) }
+                    check(HNNativeSession.isCurrent(ticket) && updated.opt("serviceStage") == next &&
+                        (HNBookingContractR10824.nonnegativeInt(updated.opt("operationRevision")) ?: -1) >= confirmedRevision)
+                    publishAttendanceRow(updated)
+                    toast("Đã đồng bộ trạng thái: " + when (next) {
+                        "arrived" -> "Đã đến"; "serving" -> "Đang phục vụ"; else -> "Đang chờ"
+                    })
                 } catch (_: ApiClient.AuthException) {
                     openLogin()
                 } catch (e: kotlinx.coroutines.CancellationException) {

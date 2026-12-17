@@ -51,9 +51,41 @@ final class HNSealedFiles {
         }
     }
     static synchronized byte[] read(File file, String alias, String scope) throws Exception {
-        if (!file.isFile()) return null;
-        if (file.length() < 29 || file.length() > MAX_BYTES + 29) throw new IllegalStateException("Invalid local record");
-        byte[] data = new AtomicFile(file).readFully();
+        File backup = new File(file.getPath() + ".bak");
+        if (!file.isFile() && !backup.isFile()) return null;
+        // AtomicFile.openRead restores a legacy backup before reading. Bound the allocation.
+        byte[] data;
+        try (java.io.FileInputStream in = new AtomicFile(file).openRead()) {
+            data = boundedRead(in);
+        }
+        return unseal(data, alias, scope);
+    }
+    private static byte[] boundedRead(java.io.FileInputStream in) throws Exception {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        int n;
+        while ((n = in.read(buffer)) != -1) {
+            if (out.size() + n > MAX_BYTES + 29) throw new IllegalStateException("Invalid local record");
+            out.write(buffer, 0, n);
+        }
+        return out.toByteArray();
+    }
+    // A lone interrupted .new must be authenticated and parsed by the journal before restoration.
+    static synchronized byte[] readInterrupted(File file, String alias, String scope) throws Exception {
+        File candidate = new File(file.getPath() + ".new");
+        if (file.exists() || new File(file.getPath() + ".bak").exists() || !candidate.isFile()) return null;
+        try (java.io.FileInputStream in = new java.io.FileInputStream(candidate)) {
+            return unseal(boundedRead(in), alias, scope);
+        }
+    }
+    static synchronized void promoteInterrupted(File file, String alias, String scope, byte[] verified) throws Exception {
+        byte[] raw = readInterrupted(file, alias, scope);
+        if (!java.util.Arrays.equals(raw, verified)) throw new IllegalStateException("Interrupted record changed");
+        // Preserve the already authenticated bytes through an atomic rename; never rewrite the sole copy.
+        File candidate = new File(file.getPath() + ".new");
+        if (!candidate.renameTo(file)) throw new IllegalStateException("Cannot restore interrupted record");
+    }
+    private static byte[] unseal(byte[] data, String alias, String scope) throws Exception {
         if (data.length < 29 || data.length > MAX_BYTES + 29 || data[0] != 1) throw new IllegalStateException("Invalid local record");
         byte[] iv = java.util.Arrays.copyOfRange(data, 1, 13);
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");

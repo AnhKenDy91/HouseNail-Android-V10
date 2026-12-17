@@ -64,12 +64,21 @@ internal object HNBookingJournalR10824 {
         val hash = identity(ticket)
         val file = file(hash)
         if (!exists(file)) return null
-        val raw = HNSealedFiles.read(file, alias, aad + hash) ?: error("Chưa đọc được nhật ký giao dịch.")
+        val committed = HNSealedFiles.read(file, alias, aad + hash)
+        val raw = committed ?: HNSealedFiles.readInterrupted(file, alias, aad + hash)
+            ?: error("Chưa đọc được nhật ký giao dịch. Không tự xóa khi chưa đối chiếu.")
         val j = JSONObject(raw.toString(Charsets.UTF_8))
         val expected = schedule(j.getJSONObject("expected")) ?: error("Mã lịch lưu không hợp lệ.")
         val version = if (j.isNull("version")) null else contract.nonnegativeInt(j.get("version")) ?: error("Phiên bản lưu không hợp lệ.")
-        return Pending(j.getString("key"), j.getString("operation"), expected, j.getString("previousDate"),
+        val entry = Pending(j.getString("key"), j.getString("operation"), expected, j.getString("previousDate"),
             j.getString("previousTime"), version, j.getLong("createdAt")).also { require(it.valid()) }
+        check(HNNativeSession.isCurrent(ticket))
+        if (committed == null) {
+            // Recover only an authenticated, valid pending entry; never silently drop evidence.
+            HNSealedFiles.promoteInterrupted(file, alias, aad + hash, raw)
+            check(HNSealedFiles.read(file, alias, aad + hash)?.contentEquals(raw) == true)
+        }
+        return entry
     }
     @Synchronized fun begin(ticket: HNNativeSession.Ticket, entry: Pending) {
         val hash = identity(ticket)
@@ -83,7 +92,7 @@ internal object HNBookingJournalR10824 {
             .put("previousDate", entry.previousDate).put("previousTime", entry.previousTime)
             .put("version", entry.version ?: JSONObject.NULL).put("createdAt", entry.createdAt)
         HNSealedFiles.write(file, alias, aad + hash, data.toString().toByteArray(Charsets.UTF_8))
-        check(HNNativeSession.isCurrent(ticket))
+        check(HNNativeSession.isCurrent(ticket) && read(ticket) == entry) { "Chưa xác nhận được nhật ký an toàn; không gửi giao dịch." }
     }
     @Synchronized fun finish(ticket: HNNativeSession.Ticket, entry: Pending) {
         val hash = identity(ticket)

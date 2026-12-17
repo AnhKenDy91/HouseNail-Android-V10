@@ -65,6 +65,10 @@ internal object HNBookingContractR10824 {
         id == expectedID && !confirmation && points != null && points >= 0 && (points <= 1 || replayed) &&
             status in listOf("awarded", "no_card", "ambiguous", "card_locked", "attendance_only", "legacy_attendance_only") &&
             (points == 0 || status == "awarded") && runCatching { OffsetDateTime.parse(completedAt); true }.getOrDefault(false)
+    fun slotProofCurrent(epoch: Long, currentEpoch: Long, revision: Long, currentRevision: Long,
+                         checkedAt: Long, now: Long): Boolean =
+        epoch == currentEpoch && revision == currentRevision && checkedAt >= 0L && now >= checkedAt &&
+            now - checkedAt <= 60_000L
     fun manualReviewReady(createdAt: Long, wallNow: Long, firstRead: Long?, checkedAt: Long, elapsedNow: Long) =
         firstRead != null && wallNow >= createdAt && wallNow - createdAt >= 120_000L &&
             checkedAt >= firstRead && checkedAt - firstRead >= 30_000L && elapsedNow >= checkedAt && elapsedNow - checkedAt <= 60_000L

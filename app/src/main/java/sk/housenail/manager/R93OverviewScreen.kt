@@ -208,6 +208,7 @@ internal fun R108CustomerUsageReport(reader:R93ReportReader,p:MainActivity.Palet
     var failed by remember(session){mutableStateOf(false)}
     var busy by remember(session){mutableStateOf(false)}
     var refresh by remember(session){mutableIntStateOf(0)}
+    var platformList by remember(session) { mutableStateOf<String?>(null) }
     val latestRevision by rememberUpdatedState(eventRevision)
     LaunchedEffect(session,online,connectionEpoch,refresh){
         if(!online){busy=false;return@LaunchedEffect}
@@ -250,9 +251,13 @@ internal fun R108CustomerUsageReport(reader:R93ReportReader,p:MainActivity.Palet
             "Cả app và web" to shown?.bothAccounts,"Tổng tài khoản khách" to shown?.totalAccounts,
             "Hoạt động app trong 30 ngày" to shown?.recentAppAccounts,
             "Chưa xác định / không có phiên" to shown?.unclassifiedAccounts).forEach{(label,n)->
-            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+            val platform = when(label) { "iPhone / iPad" -> "ios"; "Android" -> "android"; "Website" -> "web"; else -> null }
+            Row(Modifier.fillMaxWidth().then(if(platform != null) Modifier.heightIn(min=44.dp)
+                .clickable(enabled=online && shown != null) { platformList = platform } else Modifier),
+                verticalAlignment=Alignment.CenterVertically){
                 Text(label,Modifier.weight(1f),fontSize=13.sp,color=p.ink)
                 Text(n?.toString()?:"—",fontWeight=FontWeight.Bold,color=p.ink)
+                if(platform != null) Icon(Icons.Default.ChevronRight,"Xem danh sách",tint=p.accent)
             }
         }
         Row(verticalAlignment=Alignment.CenterVertically){
@@ -261,6 +266,74 @@ internal fun R108CustomerUsageReport(reader:R93ReportReader,p:MainActivity.Palet
             TextButton(onClick={refresh++},enabled=online&&!busy){Text("Đồng bộ")}
         }
     }
+    platformList?.let { platform ->
+        R158UsageDialog(reader,p,session,platform,online,connectionEpoch,
+            onLogin={platformList=null;onLogin()},onClose={platformList=null})
+    }
+}
+
+@Composable
+private fun R158UsageDialog(reader:R93ReportReader,p:MainActivity.Palette,session:String,
+    platform:String,online:Boolean,epoch:Long,onLogin:()->Unit,onClose:()->Unit){
+    var rows by remember(session,platform){mutableStateOf<List<R158UsageRow>>(emptyList())}
+    var next by remember(session,platform){mutableStateOf<String?>(null)}
+    var loaded by remember(session,platform){mutableStateOf(false)}
+    var busy by remember(session,platform){mutableStateOf(false)}
+    var error by remember(session,platform){mutableStateOf<String?>(null)}
+    var refresh by remember(session,platform){mutableIntStateOf(0)}
+    var append by remember(session,platform){mutableStateOf(false)}
+    var verified by remember(session,platform){mutableStateOf<HNNativeSession.Ticket?>(null)}
+    var checkedEpoch by remember(session,platform){mutableLongStateOf(-1L)}
+    var asOf by remember(session,platform){mutableStateOf<Long?>(null)}
+    LaunchedEffect(session,platform,online,epoch,refresh){
+        if(!online){busy=false;error="Mất kết nối. Danh sách cũ chỉ dùng để xem.";return@LaunchedEffect}
+        val adding=append && loaded && checkedEpoch==epoch && HNNativeSession.isCurrent(verified)
+        val cursor=if(adding) next else null
+        if(adding && cursor==null)return@LaunchedEffect
+        val ticket=try{HNNativeSession.current()}catch(e:ApiClient.AuthException){onLogin();return@LaunchedEffect}
+        busy=true;error=null
+        try{
+            val page=withContext(Dispatchers.IO){reader.usagePage(ticket,platform,cursor)}
+            if(!HNNativeSession.isCurrent(ticket))return@LaunchedEffect
+            val combined=if(adding)rows+page.rows else page.rows
+            check(combined.map{it.id}.distinct().size==combined.size)
+            rows=combined;next=page.next;loaded=true;verified=ticket;checkedEpoch=epoch
+            if(!adding)asOf=page.asOf?:System.currentTimeMillis()
+        }catch(e:CancellationException){throw e}
+        catch(e:ApiClient.AuthException){rows=emptyList();verified=null;onLogin()}
+        catch(e:Exception){error="Chưa tải được danh sách. Kiểm tra kết nối hoặc phiên bản máy chủ."}
+        finally{busy=false}
+    }
+    val validSession=HNNativeSession.isCurrent(verified)
+    val visible=if(validSession)rows else emptyList()
+    val title=when(platform){"ios"->"iPhone / iPad";"android"->"Android";else->"Website"}
+    val formatter=DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm").withZone(R93ParityPolicy.salonZone)
+    AlertDialog(onDismissRequest=onClose,title={Text("Khách dùng "+title)},text={
+        Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
+            Text("Tài khoản có phiên còn hiệu lực · có thể dùng nhiều nền tảng",fontSize=12.sp,color=p.secondary)
+            if(loaded && validSession){
+                Text("Đã tải "+visible.size+" tài khoản"+(if(next!=null)" · còn trang tiếp" else ""),fontSize=12.sp)
+                asOf?.let{Text("Trang đầu: "+formatter.format(java.time.Instant.ofEpochMilli(it)),fontSize=11.sp,color=p.secondary)}
+                if(!online || checkedEpoch!=epoch || error!=null)Text("Bản đã xác nhận trước · chỉ xem",fontSize=12.sp,color=p.secondary)
+                if(visible.isEmpty())Text("Không có tài khoản.")
+                LazyColumn(Modifier.heightIn(max=300.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
+                    items(visible,key={it.id}){row->
+                        Column{
+                            Text(row.name.ifBlank{"Khách hàng"},fontWeight=FontWeight.SemiBold)
+                            Text(row.platforms.joinToString(" · "){when(it){"ios"->"iOS";"android"->"Android";else->"Web"}},fontSize=12.sp,color=p.secondary)
+                            row.lastSeenAt?.let{Text("Truy cập: "+formatter.format(java.time.Instant.ofEpochMilli(it)),fontSize=11.sp,color=p.secondary)}
+                            HorizontalDivider(color=p.border)
+                        }
+                    }
+                }
+            }
+            if(busy)LinearProgressIndicator(Modifier.fillMaxWidth())
+            error?.let{Text(it,color=MaterialTheme.colorScheme.error,fontSize=12.sp)}
+            if(next!=null && checkedEpoch==epoch && validSession)
+                TextButton(onClick={append=true;refresh++},enabled=online&&!busy){Text("Tải thêm")}
+            TextButton(onClick={append=false;refresh++},enabled=online&&!busy){Text("Tải lại danh sách")}
+        }
+    },confirmButton={TextButton(onClick=onClose){Text("Đóng")}})
 }
 
 @Composable

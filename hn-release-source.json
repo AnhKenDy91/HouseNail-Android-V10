@@ -3,9 +3,9 @@
   "component": "manager-android",
   "repository": "AnhKenDy91/HouseNail-Android-V10",
   "branch": "integration/android-150-r93-parity-qa",
-  "baseCommit": "610468b6c0777a904eef5ed88cc337b7918ddf40",
-  "version": "21.10.157-qa",
-  "versionCode": 157,
+  "baseCommit": "fa32dfdf6703d7bac0dd682d75efa6ebbdb83c51",
+  "version": "21.10.158-qa",
+  "versionCode": 158,
   "versionFile": "app/build.gradle.kts",
   "requiredFiles": [
     "app/src/main/java/sk/housenail/manager/R102LiveSync.kt",
@@ -45,13 +45,17 @@
     "app/src/test/java/sk/housenail/manager/R107ParityGuardTest.java",
     "app/src/main/java/sk/housenail/manager/HNBookingContractR10824.kt",
     "app/src/main/java/sk/housenail/manager/HNBookingJournalR10824.kt",
-    "app/src/test/java/sk/housenail/manager/HNBookingContractR10824Test.kt"
+    "app/src/test/java/sk/housenail/manager/HNBookingContractR10824Test.kt",
+    "app/src/main/java/sk/housenail/manager/HNSealedFiles.java",
+    "app/src/main/java/sk/housenail/manager/R158UsagePage.kt",
+    "app/src/main/java/sk/housenail/manager/R93OverviewScreen.kt",
+    "app/src/test/java/sk/housenail/manager/R158UsagePageTest.kt"
   ],
-  "releaseStatus": "R108.24 QA candidate; guarded booking writes, scoped receipt, durable recovery and service catalog reload; native Android build and device validation required",
+  "releaseStatus": "R108.24 QA: slot revalidation, safe journal recovery, attendance receipt and owner platform lists; native build and device validation required",
   "parityReference": {
     "repository": "AnhKenDy1991/HouseNailManager-V3",
-    "commit": "4f1394725c0b2f6f3c997fb5bee9506f3142e0eb",
-    "version": "21.10.157",
+    "commit": "cc6d123258e286538695a0b03efe80acb2ec82d1",
+    "version": "21.10.158",
     "reference": "Booking contract alignment target; not proof of complete feature or visual parity"
   }
 }

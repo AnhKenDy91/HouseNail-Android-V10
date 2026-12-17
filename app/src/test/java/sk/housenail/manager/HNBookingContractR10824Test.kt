@@ -37,4 +37,13 @@ class HNBookingContractR10824Test {
         assertFalse(c.manualReviewReady(0,120000,1000,30999,31000))
         assertFalse(c.manualReviewReady(0,120000,1000,31000,91001))
     }
+
+    @Test fun slotsRequireSameConnectionAndServerRevision() {
+        assertTrue(c.slotProofCurrent(2,2,7,7,1000,61000))
+        assertFalse(c.slotProofCurrent(2,3,7,7,1000,1100))
+        assertFalse(c.slotProofCurrent(2,2,7,8,1000,1100))
+        assertFalse(c.slotProofCurrent(2,2,7,7,1000,61001))
+        assertFalse(c.slotProofCurrent(2,2,7,7,1000,999))
+        assertFalse(c.slotProofCurrent(2,2,7,7,-1,1000))
+    }
 }

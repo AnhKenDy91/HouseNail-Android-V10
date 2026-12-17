@@ -124,6 +124,32 @@ internal class R93ReportReader(private val api: ApiClient) {
         usageCache=UsageCache(ticket,requireNotNull(verified),u,android.os.SystemClock.elapsedRealtime())
         u
     }
+    fun usagePage(ticket: HNNativeSession.Ticket, platform: String, after: String?): R158UsagePage {
+        require(platform in R158UsagePage.allowedPlatforms && (after == null || after.isNotBlank()))
+        val scope = HNNativeSession.verifiedScope(ticket) ?: throw ApiClient.AuthException()
+        check(HNNativeSession.isCurrent(ticket) && scope.startsWith("owner\n"))
+        val input = JSONObject().put("platform", platform)
+        if (after != null) input.put("after", after)
+        val wire = api.callForSession(ticket, "adminCustomerAppUsageList", JSONArray().put(input))
+        check(HNNativeSession.isCurrent(ticket) && HNNativeSession.verifiedScope(ticket) == scope)
+        fun optionalLong(j: JSONObject, key: String): Long? {
+            if (j.isNull(key)) return null
+            return when (val value = j.get(key)) {
+                is Int -> value.toLong()
+                is Long -> value
+                else -> error("Invalid timestamp")
+            }
+        }
+        val list = rows(wire.getJSONArray("rows")).map { row ->
+            R158UsageRow(text(row, "id"), text(row, "name"),
+                ids(row.getJSONArray("platforms")), optionalLong(row, "lastSeenAt"))
+        }
+        return R158UsagePage(number(wire, "version"), text(wire, "platform"), list,
+            optionalText(wire, "next"), optionalLong(wire, "asOf")).also {
+            require(it.valid(platform, after)) { "Danh sách tài khoản chưa hợp lệ." }
+        }
+    }
+
     companion object {
         internal fun rows(array: JSONArray): List<JSONObject> = (0 until array.length()).map { array.getJSONObject(it) }
         private fun ids(array: JSONArray): List<String> = (0 until array.length()).map { array.get(it) as? String ?: error("ID không hợp lệ.") }
