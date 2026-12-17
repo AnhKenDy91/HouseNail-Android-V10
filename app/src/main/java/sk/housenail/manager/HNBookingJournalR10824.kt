@@ -60,44 +60,67 @@ internal object HNBookingJournalR10824 {
     private fun file(hash: String) = File(requireNotNull(directory) { "Bộ nhớ giao dịch chưa sẵn sàng." },
         "hn_booking_pending_" + hash + ".bin")
     private fun exists(file: File) = file.exists() || File(file.path + ".bak").exists() || File(file.path + ".new").exists()
-    @Synchronized fun read(ticket: HNNativeSession.Ticket): Pending? {
-        val hash = identity(ticket)
-        val file = file(hash)
-        if (!exists(file)) return null
-        val committed = HNSealedFiles.read(file, alias, aad + hash)
-        val raw = committed ?: HNSealedFiles.readInterrupted(file, alias, aad + hash)
-            ?: error("Chưa đọc được nhật ký giao dịch. Không tự xóa khi chưa đối chiếu.")
+    private fun mirror(file: File) = File(file.path + ".copy")
+    private fun decode(raw: ByteArray): Pending {
         val j = JSONObject(raw.toString(Charsets.UTF_8))
         val expected = schedule(j.getJSONObject("expected")) ?: error("Mã lịch lưu không hợp lệ.")
         val version = if (j.isNull("version")) null else contract.nonnegativeInt(j.get("version")) ?: error("Phiên bản lưu không hợp lệ.")
-        val entry = Pending(j.getString("key"), j.getString("operation"), expected, j.getString("previousDate"),
+        return Pending(j.getString("key"), j.getString("operation"), expected, j.getString("previousDate"),
             j.getString("previousTime"), version, j.getLong("createdAt")).also { require(it.valid()) }
-        check(HNNativeSession.isCurrent(ticket))
-        if (committed == null) {
-            // Recover only an authenticated, valid pending entry; never silently drop evidence.
-            HNSealedFiles.promoteInterrupted(file, alias, aad + hash, raw)
-            check(HNSealedFiles.read(file, alias, aad + hash)?.contentEquals(raw) == true)
+    }
+    private fun readCopy(file: File, scope: String): ByteArray? {
+        if (!exists(file)) return null
+        return runCatching {
+            val committed = HNSealedFiles.read(file, alias, scope)
+            val raw = committed ?: HNSealedFiles.readInterrupted(file, alias, scope)
+                ?: error("Nhật ký không đọc được")
+            decode(raw)
+            if (committed == null) HNSealedFiles.promoteInterrupted(file, alias, scope, raw)
+            raw
+        }.getOrNull()
+    }
+    @Synchronized fun read(ticket: HNNativeSession.Ticket): Pending? {
+        val hash = identity(ticket)
+        val file = file(hash)
+        val backup = mirror(file)
+        if (!exists(file) && !exists(backup)) return null
+        val primary = readCopy(file, aad + hash)
+        val secondary = readCopy(backup, aad + hash + ":copy")
+        // Two independently authenticated records may repair a damaged copy, never resolve a conflict by guessing.
+        if (primary != null && secondary != null) {
+            check(decode(primary) == decode(secondary)) { "Hai nhật ký giao dịch không khớp. Cần quản lý đối chiếu." }
         }
+        val raw = primary ?: secondary ?: error("Không đọc được cả hai nhật ký. Giữ nguyên bằng chứng; liên hệ quản lý để đối chiếu.")
+        val entry = decode(raw)
+        check(HNNativeSession.isCurrent(ticket))
+        if (primary == null) HNSealedFiles.write(file, alias, aad + hash, raw)
+        if (secondary == null) HNSealedFiles.write(backup, alias, aad + hash + ":copy", raw)
+        check(HNNativeSession.isCurrent(ticket))
         return entry
     }
     @Synchronized fun begin(ticket: HNNativeSession.Ticket, entry: Pending) {
         val hash = identity(ticket)
         val file = file(hash)
         require(entry.valid())
-        check(!exists(file)) { "Cần đối chiếu giao dịch trước khi tạo, đổi hoặc hủy lịch." }
+        check(!exists(file) && !exists(mirror(file))) { "Cần đối chiếu giao dịch trước khi tạo, đổi hoặc hủy lịch." }
         val s = entry.expected
         val data = JSONObject().put("key", entry.key).put("operation", entry.operation)
             .put("expected", JSONObject().put("id", s.id).put("date", s.date).put("time", s.time)
                 .put("serviceId", s.service).put("guestCount", s.guests).put("status", s.status))
             .put("previousDate", entry.previousDate).put("previousTime", entry.previousTime)
             .put("version", entry.version ?: JSONObject.NULL).put("createdAt", entry.createdAt)
-        HNSealedFiles.write(file, alias, aad + hash, data.toString().toByteArray(Charsets.UTF_8))
+        val raw = data.toString().toByteArray(Charsets.UTF_8)
+        HNSealedFiles.write(file, alias, aad + hash, raw)
+        HNSealedFiles.write(mirror(file), alias, aad + hash + ":copy", raw)
         check(HNNativeSession.isCurrent(ticket) && read(ticket) == entry) { "Chưa xác nhận được nhật ký an toàn; không gửi giao dịch." }
     }
     @Synchronized fun finish(ticket: HNNativeSession.Ticket, entry: Pending) {
         val hash = identity(ticket)
         check(read(ticket) == entry) { "Nhật ký giao dịch đã thay đổi." }
         val file = file(hash)
+        // A crash between deletions can only resurrect a pending review, never authorize a duplicate write.
+        HNSealedFiles.erase(mirror(file))
+        check(!exists(mirror(file))) { "Chưa đóng được bản sao nhật ký." }
         HNSealedFiles.erase(file)
         check(!exists(file)) { "Chưa đóng được nhật ký giao dịch." }
     }

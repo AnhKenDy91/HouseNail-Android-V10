@@ -267,14 +267,14 @@ internal fun R108CustomerUsageReport(reader:R93ReportReader,p:MainActivity.Palet
         }
     }
     platformList?.let { platform ->
-        R158UsageDialog(reader,p,session,platform,online,connectionEpoch,
+        R158UsageDialog(reader,p,session,platform,online,connectionEpoch,eventRevision,
             onLogin={platformList=null;onLogin()},onClose={platformList=null})
     }
 }
 
 @Composable
 private fun R158UsageDialog(reader:R93ReportReader,p:MainActivity.Palette,session:String,
-    platform:String,online:Boolean,epoch:Long,onLogin:()->Unit,onClose:()->Unit){
+    platform:String,online:Boolean,epoch:Long,eventRevision:Long,onLogin:()->Unit,onClose:()->Unit){
     var rows by remember(session,platform){mutableStateOf<List<R158UsageRow>>(emptyList())}
     var next by remember(session,platform){mutableStateOf<String?>(null)}
     var loaded by remember(session,platform){mutableStateOf(false)}
@@ -285,19 +285,21 @@ private fun R158UsageDialog(reader:R93ReportReader,p:MainActivity.Palette,sessio
     var verified by remember(session,platform){mutableStateOf<HNNativeSession.Ticket?>(null)}
     var checkedEpoch by remember(session,platform){mutableLongStateOf(-1L)}
     var asOf by remember(session,platform){mutableStateOf<Long?>(null)}
-    LaunchedEffect(session,platform,online,epoch,refresh){
+    var checkedRevision by remember(session,platform){mutableLongStateOf(-1L)}
+    val latestRevision by rememberUpdatedState(eventRevision)
+    LaunchedEffect(session,platform,online,epoch,eventRevision,refresh){
         if(!online){busy=false;error="Mất kết nối. Danh sách cũ chỉ dùng để xem.";return@LaunchedEffect}
-        val adding=append && loaded && checkedEpoch==epoch && HNNativeSession.isCurrent(verified)
+        val adding=append && loaded && checkedEpoch==epoch && checkedRevision==eventRevision && HNNativeSession.isCurrent(verified)
         val cursor=if(adding) next else null
         if(adding && cursor==null)return@LaunchedEffect
         val ticket=try{HNNativeSession.current()}catch(e:ApiClient.AuthException){onLogin();return@LaunchedEffect}
         busy=true;error=null
         try{
             val page=withContext(Dispatchers.IO){reader.usagePage(ticket,platform,cursor)}
-            if(!HNNativeSession.isCurrent(ticket))return@LaunchedEffect
+            if(!HNNativeSession.isCurrent(ticket) || latestRevision!=eventRevision)return@LaunchedEffect
             val combined=if(adding)rows+page.rows else page.rows
             check(combined.map{it.id}.distinct().size==combined.size)
-            rows=combined;next=page.next;loaded=true;verified=ticket;checkedEpoch=epoch
+            rows=combined;next=page.next;loaded=true;verified=ticket;checkedEpoch=epoch;checkedRevision=eventRevision;append=false
             if(!adding)asOf=page.asOf?:System.currentTimeMillis()
         }catch(e:CancellationException){throw e}
         catch(e:ApiClient.AuthException){rows=emptyList();verified=null;onLogin()}
@@ -314,7 +316,7 @@ private fun R158UsageDialog(reader:R93ReportReader,p:MainActivity.Palette,sessio
             if(loaded && validSession){
                 Text("Đã tải "+visible.size+" tài khoản"+(if(next!=null)" · còn trang tiếp" else ""),fontSize=12.sp)
                 asOf?.let{Text("Trang đầu: "+formatter.format(java.time.Instant.ofEpochMilli(it)),fontSize=11.sp,color=p.secondary)}
-                if(!online || checkedEpoch!=epoch || error!=null)Text("Bản đã xác nhận trước · chỉ xem",fontSize=12.sp,color=p.secondary)
+                if(!online || checkedEpoch!=epoch || checkedRevision!=eventRevision || error!=null)Text("Bản đã xác nhận trước · chỉ xem",fontSize=12.sp,color=p.secondary)
                 if(visible.isEmpty())Text("Không có tài khoản.")
                 LazyColumn(Modifier.heightIn(max=300.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
                     items(visible,key={it.id}){row->
@@ -329,7 +331,7 @@ private fun R158UsageDialog(reader:R93ReportReader,p:MainActivity.Palette,sessio
             }
             if(busy)LinearProgressIndicator(Modifier.fillMaxWidth())
             error?.let{Text(it,color=MaterialTheme.colorScheme.error,fontSize=12.sp)}
-            if(next!=null && checkedEpoch==epoch && validSession)
+            if(next!=null && checkedEpoch==epoch && checkedRevision==eventRevision && validSession && error==null)
                 TextButton(onClick={append=true;refresh++},enabled=online&&!busy){Text("Tải thêm")}
             TextButton(onClick={append=false;refresh++},enabled=online&&!busy){Text("Tải lại danh sách")}
         }

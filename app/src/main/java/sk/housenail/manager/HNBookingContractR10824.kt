@@ -69,6 +69,11 @@ internal object HNBookingContractR10824 {
                          checkedAt: Long, now: Long): Boolean =
         epoch == currentEpoch && revision == currentRevision && checkedAt >= 0L && now >= checkedAt &&
             now - checkedAt <= 60_000L
+    fun evidenceCurrent(epoch: Long, currentEpoch: Long, revision: Long, currentRevision: Long): Boolean =
+        epoch == currentEpoch && revision == currentRevision
+    fun eligibleCompletion(completed: Boolean, cancelled: Boolean, noShow: Boolean, points: Int?,
+                           started: Boolean, active: Boolean, reconcile: Boolean): Boolean =
+        !cancelled && !noShow && if (reconcile) completed && points == 0 else !completed && started && active
     fun manualReviewReady(createdAt: Long, wallNow: Long, firstRead: Long?, checkedAt: Long, elapsedNow: Long) =
         firstRead != null && wallNow >= createdAt && wallNow - createdAt >= 120_000L &&
             checkedAt >= firstRead && checkedAt - firstRead >= 30_000L && elapsedNow >= checkedAt && elapsedNow - checkedAt <= 60_000L

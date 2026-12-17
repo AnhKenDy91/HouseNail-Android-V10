@@ -133,6 +133,7 @@ class MainActivity : ComponentActivity() {
     private var calendarNetwork: android.net.Network? = null
     private var calendarConnectionEpoch by mutableLongStateOf(0L)
     private var dayConfirmedEpoch = -1L
+    private var dayConfirmedRevision = -1L
     private var dayConfirmedAt = -1L
     private var dayConfirmedTicket: HNNativeSession.Ticket? = null
     private var dayEventVersionR102: R102LiveVersion? = null
@@ -145,10 +146,10 @@ class MainActivity : ComponentActivity() {
         return network.takeIf{manager.getNetworkCapabilities(it)?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)==true}
     }
     private fun dayCurrent():Boolean = authenticated && deviceUnlocked &&
-        HNNativeSession.isCurrent(dayConfirmedTicket) &&
+        HNNativeSession.isCurrent(dayConfirmedTicket) && dayConfirmedRevision == eventRevisionR102 &&
         R96ReadFreshness.current(calendarNetwork!=null&&validatedCalendarNetwork()==calendarNetwork,
             dayConfirmedEpoch,calendarConnectionEpoch,dayConfirmedAt,android.os.SystemClock.elapsedRealtime(),90_000L,dayReadError)
-    private fun invalidateDayAuthority(){dayConfirmedAt=-1L;dayConfirmedTicket=null;dayEventVersionR102=null;daySnapshotReadAtR102=-1L;dayFresh=false}
+    private fun invalidateDayAuthority(){dayConfirmedRevision=-1L;dayConfirmedAt=-1L;dayConfirmedTicket=null;dayEventVersionR102=null;daySnapshotReadAtR102=-1L;dayFresh=false}
     private fun currentBooking(b:JSONObject):Boolean = dayCurrent() && b.opt("localSnapshotOnly") != true && b.optString("date")==selectedDay.format(dayFmt) &&
         bookings.any{it.optString("id")==b.optString("id")&&it.toString()==b.toString()}
     private fun openVerifiedBooking(b:JSONObject) {
@@ -283,13 +284,14 @@ class MainActivity : ComponentActivity() {
     private var bookingReviewFirst: Long? = null
     private var bookingReviewChecked by mutableStateOf(-1L)
     private var bookingReviewEpoch = -1L
+    private var bookingReviewRevision = -1L
     private var bookingReviewManual by mutableStateOf(false)
     private var bookingReviewClock by mutableStateOf(0L)
 
     private fun resetBookingReview() {
         bookingReviewEntry = null; bookingReviewSession = ""; bookingReviewVisible = false
         bookingReviewBusy = false; bookingReviewMessage = ""; bookingReviewObserved = null
-        bookingReviewFirst = null; bookingReviewChecked = -1L; bookingReviewEpoch = -1L
+        bookingReviewFirst = null; bookingReviewChecked = -1L; bookingReviewEpoch = -1L; bookingReviewRevision = -1L
         bookingReviewManual = false
     }
 
@@ -325,7 +327,7 @@ class MainActivity : ComponentActivity() {
 
     private fun bookingReviewCanAcknowledge(): Boolean {
         val entry = bookingReviewEntry ?: return false
-        return bookingReviewSession == r93Session && bookingReviewEpoch == calendarConnectionEpoch &&
+        return bookingReviewSession == r93Session && HNBookingContractR10824.evidenceCurrent(bookingReviewEpoch, calendarConnectionEpoch, bookingReviewRevision, eventRevisionR102) &&
             validatedCalendarNetwork() != null && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
             HNBookingContractR10824.manualReviewReady(entry.createdAt, System.currentTimeMillis(),
                 bookingReviewFirst, bookingReviewChecked, android.os.SystemClock.elapsedRealtime())
@@ -340,6 +342,7 @@ class MainActivity : ComponentActivity() {
         val session = r93Session
         val epoch = calendarConnectionEpoch
         val network = validatedCalendarNetwork()
+        val evidenceRevision = eventRevisionR102
         val previous = bookingReviewObserved
         bookingReviewBusy = true
         bookingReviewMessage = ""
@@ -347,7 +350,13 @@ class MainActivity : ComponentActivity() {
             try {
                 val current = withContext(Dispatchers.IO) { HNBookingJournalR10824.lookup(api, ticket, entry) }
                 if (!authenticated || !deviceUnlocked || session != r93Session || bookingReviewEntry != entry ||
-                    !HNNativeSession.isCurrent(ticket) || epoch != calendarConnectionEpoch || network != validatedCalendarNetwork()) return@launch
+                    !HNNativeSession.isCurrent(ticket) || epoch != calendarConnectionEpoch || network != validatedCalendarNetwork() ||
+                    evidenceRevision != eventRevisionR102) {
+                    if (session == r93Session) {
+                        bookingReviewFirst = null; bookingReviewChecked = -1L; bookingReviewManual = false
+                    }
+                    return@launch
+                }
                 val matched = current != null && entry.matchesCurrent(current)
                 val reviewed = acknowledge && previous == current && bookingReviewManual && bookingReviewCanAcknowledge()
                 if (matched || reviewed) {
@@ -365,9 +374,9 @@ class MainActivity : ComponentActivity() {
                     reloadDay()
                 } else {
                     val now = android.os.SystemClock.elapsedRealtime()
-                    if (bookingReviewEpoch != epoch || bookingReviewFirst == null || previous != current)
+                    if (!HNBookingContractR10824.evidenceCurrent(bookingReviewEpoch, epoch, bookingReviewRevision, evidenceRevision) || bookingReviewFirst == null || previous != current)
                         bookingReviewFirst = now
-                    bookingReviewEpoch = epoch; bookingReviewChecked = now; bookingReviewObserved = current
+                    bookingReviewEpoch = epoch; bookingReviewRevision = evidenceRevision; bookingReviewChecked = now; bookingReviewObserved = current
                     bookingReviewManual = false
                     bookingReviewMessage = if (current == null)
                         "Chưa tìm thấy mã lịch trong phạm vi kiểm tra. Điều này không chứng minh yêu cầu trước thất bại."
@@ -392,6 +401,11 @@ class MainActivity : ComponentActivity() {
         }
         LaunchedEffect(entry.key, calendarConnectionEpoch) {
             if (!bookingReviewBusy && validatedCalendarNetwork() != null) recoverBookingReview()
+        }
+        LaunchedEffect(entry.key, calendarConnectionEpoch, eventRevisionR102) {
+            if (!HNBookingContractR10824.evidenceCurrent(bookingReviewEpoch, calendarConnectionEpoch, bookingReviewRevision, eventRevisionR102)) {
+                bookingReviewFirst = null; bookingReviewChecked = -1L; bookingReviewManual = false
+            }
         }
         val ready = bookingReviewClock >= 0L && bookingReviewCanAcknowledge()
         AlertDialog(
@@ -552,9 +566,11 @@ class MainActivity : ComponentActivity() {
                         if (hint) {
                             pending = true
                             eventRevisionR102++
+                            invalidateDayAuthority()
+                            invalidateReportAuthority()
                             R97SharedInboxReader.signal()
                         }
-                        if (ticket != null && (pending || now >= nextCalendar) &&
+                        if (ticket != null && (pending || now >= nextCalendar || (dayConfirmedRevision != eventRevisionR102 && now >= nextCalendar - 50_000L)) &&
                             !dayRequestActive && !actionLoading) {
                             pending = false
                             nextCalendar = now + 60_000L
@@ -668,6 +684,7 @@ class MainActivity : ComponentActivity() {
         dayLoading = lastSync == null
         val day = selectedDay.format(dayFmt)
         val generation = ++bookingLoadGeneration
+        val requestedRevision = eventRevisionR102
         val session=r93Session
         val epoch=calendarConnectionEpoch
         val network=validatedCalendarNetwork()
@@ -700,11 +717,16 @@ class MainActivity : ComponentActivity() {
                 withContext(Dispatchers.Main) {
                     if (!HNCalendarReadPolicy.accepts(day, selectedDay.format(dayFmt), generation, bookingLoadGeneration, authenticated)||
                         session!=r93Session||epoch!=calendarConnectionEpoch||network!=validatedCalendarNetwork()||!HNNativeSession.isCurrent(startingTicket)) return@withContext
+                    if (requestedRevision != eventRevisionR102 || (beforeR102 != null && afterR102 != null && beforeR102 != afterR102)) {
+                        invalidateDayAuthority()
+                        dayRequestActive = false; dayLoading = false
+                        return@withContext
+                    }
                     if(bookings.map{it.toString()}!=list.map{it.toString()})bookings=list
                     dayReadError = false
                     dayEventVersionR102 = beforeR102?.takeIf { it == afterR102 }
                     if (!reuseR102) daySnapshotReadAtR102 = android.os.SystemClock.elapsedRealtime()
-                    dayConfirmedTicket=startingTicket;dayConfirmedAt=android.os.SystemClock.elapsedRealtime();dayConfirmedEpoch=epoch;dayFresh=dayCurrent()
+                    dayConfirmedTicket=startingTicket;dayConfirmedAt=android.os.SystemClock.elapsedRealtime();dayConfirmedEpoch=epoch;dayConfirmedRevision=requestedRevision;dayFresh=dayCurrent()
                     if (!staffAccount) HouseNailTodayWidget.save(this@MainActivity, day, list)
                     val openID = selectedBooking?.optString("id")
                     if (!openID.isNullOrEmpty()) {
@@ -819,24 +841,69 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun mutateMember(action: String, args: JSONArray, success: String, returnToList: Boolean = false) {
+    private fun mutateMember(action: String, args: JSONArray, success: String, expectedSession: String, returnToList: Boolean = false) {
+        if (expectedSession != r93Session || !authenticated || !deviceUnlocked || staffAccount || actionLoading || validatedCalendarNetwork() == null) return
+        val ticket = runCatching { HNNativeSession.current() }.getOrElse { openLogin(); return }
+        val identity = HNNativeSession.verifiedScope(ticket) ?: return
+        if (!identity.startsWith("owner\n")) return
+        val session = r93Session
+        val member = selectedMember ?: return
+        val id = args.optString(0)
+        if (id.isBlank()) return
         actionLoading = true
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                api.call(action, args)
+                check(HNNativeSession.isCurrent(ticket) && api.verifiedSessionScope() == identity && HNNativeSession.isCurrent(ticket))
+                val before = api.callForSession(ticket, "adminLoyaltyFind", JSONArray().put(id)).getJSONArray("_value")
+                check(before.length() == 1)
+                val row = before.getJSONObject(0)
+                check(row.opt("cardId") == id)
+                val issued = row.optString("createdAt")
+                check(issued.isNotBlank() && issued != "null")
+                fun tier(value: JSONObject) = value.optString("vipTier").takeIf { it in listOf("standard","silver","gold","vip") } ?: "auto"
+                fun lock(value: JSONObject) = value.optString("lockStatus","active").ifBlank { "active" }
+                when (action) {
+                    "adminLoyaltySetVipTier" -> check(args.opt(3) == issued && args.opt(2) == tier(row))
+                    "adminLoyaltySetLock" -> check(args.opt(3) == issued && args.opt(4) == lock(row))
+                    "adminLoyaltyDeleteCard" -> {
+                        val expected = args.getJSONObject(1)
+                        check(expected.opt("cardId") == id && expected.opt("createdAt") == issued &&
+                            HNBookingContractR10824.nonnegativeInt(expected.opt("totalVisits")) != null &&
+                            HNBookingContractR10824.nonnegativeInt(row.opt("totalVisits")) ==
+                                HNBookingContractR10824.nonnegativeInt(expected.opt("totalVisits")))
+                    }
+                    else -> error("Unsupported member mutation")
+                }
+                check(HNNativeSession.isCurrent(ticket) && HNNativeSession.verifiedScope(ticket) == identity)
+                api.callForSession(ticket, action, args)
+                val after = api.callForSession(ticket, "adminLoyaltyFind", JSONArray().put(id)).getJSONArray("_value")
+                if (action == "adminLoyaltyDeleteCard") check(after.length() == 0)
+                else {
+                    check(after.length() == 1)
+                    val updated = after.getJSONObject(0)
+                    check(updated.opt("cardId") == id && updated.opt("createdAt") == issued)
+                    if (action == "adminLoyaltySetVipTier") check(tier(updated) == args.optString(1))
+                    else check(lock(updated) == if (args.opt(1) == true) "locked" else "active")
+                }
                 withContext(Dispatchers.Main) {
-                    if (returnToList) selectedMember = null
-                    memberRefresh++
+                    if (session != r93Session || !authenticated || !HNNativeSession.isCurrent(ticket)) return@withContext
+                    if (returnToList && selectedMember == member) selectedMember = null
+                    memberRefresh++; eventRevisionR102++; invalidateDayAuthority(); invalidateReportAuthority()
                     loadMembers(memberQuery)
                     toast(success)
                 }
-            } catch (e: Exception) {
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: ApiClient.AuthException) {
+                withContext(Dispatchers.Main) { if (session == r93Session && authenticated) openLogin() }
+            } catch (_: Exception) {
                 withContext(Dispatchers.Main) {
-                    toast((e.message ?: "Chưa xác nhận được thay đổi.") +
-                        " Kiểm tra lại trên website trước khi thử lại.")
+                    if (session == r93Session && authenticated) {
+                        memberRefresh++; eventRevisionR102++; invalidateDayAuthority(); invalidateReportAuthority()
+                        toast("Chưa xác nhận được thay đổi thẻ. Hãy đối chiếu dữ liệu mới nhất trước khi thử lại.")
+                    }
                 }
             } finally {
-                withContext(Dispatchers.Main) { actionLoading = false }
+                withContext(Dispatchers.Main) { if (session == r93Session) actionLoading = false }
             }
         }
     }
@@ -2422,6 +2489,8 @@ class MainActivity : ComponentActivity() {
         var confirmCancel by remember(id, version, revision, receipt) { mutableStateOf(false) }
         var confirmOutcome by remember(id, version, revision, receipt) { mutableStateOf(false) }
         var confirmComplete by remember(id, version, revision, receipt) { mutableStateOf(false) }
+        var confirmReconcile by remember(id, version, revision, receipt) { mutableStateOf(false) }
+        var rewardReconcile by remember(id, version, revision, receipt) { mutableStateOf(false) }
         var confirmBookingReward by remember(id, version, revision, receipt) { mutableStateOf(false) }
         var confirmUndoAttendance by remember(id, version, revision, receipt) { mutableStateOf(false) }
         var showAssignment by remember(id,r93Session) { mutableStateOf(false) }
@@ -2430,7 +2499,7 @@ class MainActivity : ComponentActivity() {
         val canAct=guarded&&dayFresh&&currentBooking(b)
         if(!canAct){
             // Preserve a separate read-only view; never render old operation or reward controls.
-            LaunchedEffect(id,canAct){confirmCancel=false;confirmOutcome=false;confirmComplete=false;confirmBookingReward=false;confirmUndoAttendance=false;showAssignment=false;rewardToken=null}
+            LaunchedEffect(id,canAct){confirmCancel=false;confirmOutcome=false;confirmComplete=false;confirmReconcile=false;confirmBookingReward=false;confirmUndoAttendance=false;showAssignment=false;rewardToken=null}
             Column(Modifier.fillMaxWidth().padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
                 Text("Bản xác nhận trước · chỉ xem",fontWeight=FontWeight.Bold,color=p.secondary)
                 VIPPanel(p){
@@ -2453,7 +2522,7 @@ class MainActivity : ComponentActivity() {
         )
         fun saveStage(next: String) {
             val ticket=dayConfirmedTicket ?: return
-            if (updating || !guarded || revision < 0 || !currentBooking(b)) return
+            if (updating || actionLoading || !guarded || revision < 0 || !currentBooking(b)) return
             updating = true
             bookingScope.launch {
                 try {
@@ -2482,13 +2551,15 @@ class MainActivity : ComponentActivity() {
                 } finally { updating = false }
             }
         }
-        fun complete(reward: Boolean) {
+        fun complete(reward: Boolean, reconcile: Boolean = false) {
             val ticket=dayConfirmedTicket ?: return
-            if (updating || !guarded || !currentBooking(b) || !started || !matchesCalendarFilter(b, "Cần phục vụ")) return
+            val eligible = HNBookingContractR10824.eligibleCompletion(b.completed(), b.optString("status") == "cancelled", b.noShow(),
+                HNBookingContractR10824.nonnegativeInt(b.opt("loyaltyPointsAwarded")), started, matchesCalendarFilter(b, "Cần phục vụ"), reconcile)
+            if (updating || actionLoading || !guarded || !currentBooking(b) || !eligible) return
             updating = true
             bookingScope.launch {
                 try {
-                    val options = JSONObject().put("reconcile", false).put("rewardConfirmed", reward)
+                    val options = JSONObject().put("reconcile", reconcile).put("rewardConfirmed", reward)
                     options.put("expectedVersion", version).put("requireRewardToken", true)
                     if (reward) options.put("rewardToken", requireNotNull(rewardToken) { "Tải lại lịch để xác nhận ưu đãi." })
                     val result = withContext(Dispatchers.IO) {
@@ -2502,6 +2573,7 @@ class MainActivity : ComponentActivity() {
                         check(HNBookingContractR10824.validReward(result.optString("id"), id, confirmation,
                             points, result.optString("loyaltyStatus"), token))
                         rewardToken = token
+                        rewardReconcile = reconcile
                         confirmBookingReward = true
                     } else {
                         check(HNBookingContractR10824.validCompletion(result.optString("id"), id,
@@ -2574,8 +2646,14 @@ class MainActivity : ComponentActivity() {
                     OutlinedButton(onClick={showAssignment=true},enabled=!updating&&!loading,modifier=Modifier.fillMaxWidth()){Text("Chọn nhân viên")}
                 }
             }
-            if (bookingCategory(b) == "Hoàn thành" && !staffAccount) item {
-                OutlinedButton(onClick = { confirmUndoAttendance = true }) { Text("Hoàn tác xác nhận đã đến") }
+            if (b.completed() && b.optString("status") != "cancelled" && !b.noShow() &&
+                HNBookingContractR10824.nonnegativeInt(b.opt("loyaltyPointsAwarded")) == 0) item {
+                VIPPanel(p) {
+                    Text("Tích điểm còn thiếu", fontWeight=FontWeight.SemiBold, color=p.ink)
+                    OutlinedButton(onClick={confirmReconcile=true},enabled=!updating&&!actionLoading){Text("Ghi bù 1 lượt vào thẻ của khách")}
+                    if(!staffAccount) OutlinedButton(onClick={confirmUndoAttendance=true},enabled=!updating&&!actionLoading &&
+                        !b.optString("completedAt").isBlank() && !b.isNull("completedAt")) {Text("Hoàn tác xác nhận đã đến")}
+                }
             }
             if(editable) item {
                 VIPPanel(p) {
@@ -2626,11 +2704,18 @@ class MainActivity : ComponentActivity() {
             confirmButton = { TextButton(onClick = { confirmComplete = false; complete(false) }) { Text("Xác nhận") } },
             dismissButton = { TextButton(onClick = { confirmComplete = false }) { Text("Quay lại") } }
         )
+        if (confirmReconcile) AlertDialog(
+            onDismissRequest={confirmReconcile=false},
+            title={Text("Ghi bù một lượt cho lịch này?")},
+            text={Text("Máy chủ kiểm tra đúng lịch, thẻ hợp lệ và chống cộng điểm trùng.")},
+            confirmButton={TextButton(onClick={confirmReconcile=false;complete(false,true)},enabled=!updating&&!actionLoading){Text("Kiểm tra và ghi bù")}},
+            dismissButton={TextButton(onClick={confirmReconcile=false}){Text("Quay lại")}}
+        )
         if (confirmBookingReward) AlertDialog(
             onDismissRequest = { confirmBookingReward = false },
             title = { Text("Ưu đãi lượt thứ 6") },
             text = { Text("Bạn đã giảm 10 € cho khách khi thanh toán chưa?") },
-            confirmButton = { TextButton(onClick = { confirmBookingReward = false; complete(true) }) { Text("Đã giảm 10 €") } },
+            confirmButton = { TextButton(onClick = { confirmBookingReward = false; complete(true,rewardReconcile) }) { Text("Đã giảm 10 €") } },
             dismissButton = { TextButton(onClick = { confirmBookingReward = false }) { Text("Để sau") } }
         )
         if(confirmCancel) AlertDialog(onDismissRequest={confirmCancel=false},
@@ -3436,11 +3521,11 @@ class MainActivity : ComponentActivity() {
                                 val selected=if(tier=="auto") c.optString("vipTier") !in listOf("standard","silver","gold","vip")
                                     else c.optString("vipTier")==tier
                                 FilterChip(selected=selected,onClick={
-                                    if(!busy && !actionLoading && c.optString("createdAt","").let { it.isNotBlank() && it!="null" }) mutateMember("adminLoyaltySetVipTier",
+                                    if(fresh && !busy && !actionLoading && c.optString("createdAt","").let { it.isNotBlank() && it!="null" }) mutateMember("adminLoyaltySetVipTier",
                                         JSONArray().put(c.optString("cardId")).put(tier)
                                             .put(c.optString("vipTier").takeIf { it in listOf("standard","silver","gold","vip") } ?: "auto")
                                             .put(c.optString("createdAt")),
-                                        "Đã cập nhật hạng thành viên.")
+                                        "Đã cập nhật hạng thành viên.", session)
                                 },label={Text(if(tier=="auto")"Tự động" else tierTitle(tier))})
                             }
                         }
@@ -3469,14 +3554,14 @@ class MainActivity : ComponentActivity() {
                             OutlinedTextField(lockReason,{lockReason=it},label={Text("Lý do khóa thẻ")},
                                 modifier=Modifier.fillMaxWidth(),maxLines=3)
                         OutlinedButton(onClick={confirmLock=true},modifier=Modifier.fillMaxWidth(),
-                            enabled=!busy&&(c.optString("lockStatus")=="locked"||lockReason.trim().isNotEmpty())) {
+                            enabled=fresh&&!busy&&!actionLoading&&(c.optString("lockStatus")=="locked"||lockReason.trim().isNotEmpty())) {
                             Text(if(c.optString("lockStatus")=="locked")"Mở khóa thẻ" else "Khóa thẻ")
                         }
                         TextButton(onClick={
                             deleteReason = ""
                             confirmDelete = JSONObject(c.toString())
                         },modifier=Modifier.fillMaxWidth(),
-                            enabled=!busy && !actionLoading && c.has("totalVisits") &&
+                            enabled=fresh && !busy && !actionLoading && c.has("totalVisits") &&
                                 c.optString("createdAt", "").let { it.isNotBlank() && it != "null" }) {
                             Text("Hủy thẻ",color=MaterialTheme.colorScheme.error)
                         }
@@ -3535,7 +3620,7 @@ class MainActivity : ComponentActivity() {
                 confirmLock=false
                 val snapshot=card
                 val issuance=snapshot?.optString("createdAt","").orEmpty()
-                if (snapshot == null || issuance.isBlank() || issuance == "null") {
+                if (!fresh || busy || actionLoading || snapshot == null || issuance.isBlank() || issuance == "null") {
                     feedback="Hãy tải lại thẻ trước khi đổi trạng thái."
                 } else {
                     val status=snapshot.optString("lockStatus","active").ifBlank { "active" }
@@ -3543,7 +3628,7 @@ class MainActivity : ComponentActivity() {
                     mutateMember("adminLoyaltySetLock",
                         JSONArray().put(snapshot.optString("cardId")).put(!isLocked)
                             .put(if(isLocked)"" else lockReason.trim()).put(issuance).put(status),
-                        if(isLocked)"Đã mở khóa thẻ." else "Đã khóa thẻ.")
+                        if(isLocked)"Đã mở khóa thẻ." else "Đã khóa thẻ.", session)
                 }
             }){Text("Xác nhận")}},
             dismissButton={TextButton(onClick={confirmLock=false}){Text("Không")}})
@@ -3564,13 +3649,13 @@ class MainActivity : ComponentActivity() {
                         label={Text("Lý do hủy thẻ (bắt buộc)")},
                         modifier=Modifier.fillMaxWidth(), maxLines=4)
                 }},
-                confirmButton={TextButton(enabled=valid && !busy && !actionLoading,onClick={
+                confirmButton={TextButton(enabled=valid && fresh && !busy && !actionLoading,onClick={
                     val payload = JSONObject().put("cardId", cardId).put("createdAt", issuance)
                         .put("totalVisits", total).put("reason", reason)
                     confirmDelete=null
                     deleteReason=""
                     mutateMember("adminLoyaltyDeleteCard", JSONArray().put(cardId).put(payload),
-                        "Đã hủy thẻ.", true)
+                        "Đã hủy thẻ.", session, true)
                 }){Text("Hủy thẻ vĩnh viễn",color=MaterialTheme.colorScheme.error)}},
                 dismissButton={TextButton(onClick={confirmDelete=null; deleteReason=""}){Text("Không")}})
         }

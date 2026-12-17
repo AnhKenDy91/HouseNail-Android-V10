@@ -46,4 +46,21 @@ class HNBookingContractR10824Test {
         assertFalse(c.slotProofCurrent(2,2,7,7,1000,999))
         assertFalse(c.slotProofCurrent(2,2,7,7,-1,1000))
     }
+
+    @Test fun reviewEvidenceMustMatchConnectionAndRevision() {
+        assertTrue(c.evidenceCurrent(2,2,7,7))
+        assertFalse(c.evidenceCurrent(2,3,7,7))
+        assertFalse(c.evidenceCurrent(2,2,7,8))
+    }
+    @Test fun completionReconciliationRequiresCompletedUnawardedBooking() {
+        assertTrue(c.eligibleCompletion(true,false,false,0,true,false,true))
+        assertFalse(c.eligibleCompletion(true,false,false,1,true,false,true))
+        assertFalse(c.eligibleCompletion(true,false,false,null,true,false,true))
+        assertFalse(c.eligibleCompletion(false,false,false,0,true,true,true))
+        assertFalse(c.eligibleCompletion(true,true,false,0,true,false,true))
+        assertFalse(c.eligibleCompletion(true,false,true,0,true,false,true))
+        assertTrue(c.eligibleCompletion(false,false,false,0,true,true,false))
+        assertFalse(c.eligibleCompletion(false,false,false,0,false,true,false))
+        assertFalse(c.eligibleCompletion(true,false,false,0,true,true,false))
+    }
 }
