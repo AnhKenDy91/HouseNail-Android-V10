@@ -4,8 +4,8 @@
   "repository": "AnhKenDy91/HouseNail-Android-V10",
   "branch": "integration/android-150-r93-parity-qa",
   "baseCommit": "160ed45c9e5edb1c139eedf65346f4432a5c2895",
-  "version": "21.10.153-qa",
-  "versionCode": 153,
+  "version": "21.10.155-qa",
+  "versionCode": 155,
   "versionFile": "app/build.gradle.kts",
   "requiredFiles": [
     "app/src/main/java/sk/housenail/manager/R102LiveSync.kt",
@@ -44,10 +44,11 @@
     "app/src/main/java/sk/housenail/manager/R107ParityGuard.java",
     "app/src/test/java/sk/housenail/manager/R107ParityGuardTest.java"
   ],
-  "releaseStatus": "QA only; R107 consolidated source plus verified-account notification and print guards; full Android CI and physical-device/visual tests required",
+  "releaseStatus": "R108.14 QA candidate; scoped service recovery, platform usage report and source checks; native Android build and device validation required",
   "parityReference": {
     "repository": "AnhKenDy1991/HouseNailManager-V3",
-    "commit": "60350246e94e1cbf6723ffad9668432350e96bde",
-    "version": "21.10.153"
+    "commit": "94ed4abd4b840f5ae88de94ae44fedd73c6c1fd8",
+    "version": "21.10.155",
+    "reference": "iOS sync behavior target, not proof of complete feature or visual parity"
   }
 }

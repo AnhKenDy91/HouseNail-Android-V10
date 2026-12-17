@@ -143,7 +143,7 @@ internal object R93SmartReads {
         }
         return value
     }
-    fun read(api:ApiClient,action:String,args:JSONArray):JSONObject{
+    fun read(api:ApiClient,action:String,args:JSONArray,force:Boolean=false):JSONObject{
         require(action in setOf("adminList","adminLoyaltyList","adminBookingConfig"))
         val req=begin(action,args)
         try{
@@ -154,7 +154,7 @@ internal object R93SmartReads {
                 checkScope(req)
                 return display(req,action,args,legacy(action,args,full))
             }
-            if(action=="adminList"&&!HNCoreReadPolicyR105.calendarSupportsDelta(args.getString(0),args.getString(1)))
+            if(force||(action=="adminList"&&!HNCoreReadPolicyR105.calendarSupportsDelta(args.getString(0),args.getString(1))))
                 return fullRead()
             val known=JSONArray().also{a->req.prior?.tags?.forEach{a.put(it)}}
             val wire=try { api.smartRead(req.credential,action,args,known) }
@@ -181,6 +181,8 @@ internal object R93SmartReads {
             }.getOrNull()
             if(merged!=null){
                 checkScope(req)
+                if(action=="adminBookingConfig"&&R96ReadFreshness.needsFullCatalogConfirmation(
+                    merged.second.getJSONArray("services").length(),false))return fullRead()
                 save(req,merged.first)
                 return display(req,action,args,merged.second)
             }
@@ -189,5 +191,5 @@ internal object R93SmartReads {
     }
     fun calendar(api:ApiClient,from:String,to:String):JSONArray=read(api,"adminList",JSONArray().put(from).put(to)).getJSONArray("_value")
     fun members(api:ApiClient,page:Int,query:String):JSONObject=read(api,"adminLoyaltyList",JSONArray().put(page).put(query))
-    fun catalog(api:ApiClient):JSONObject=read(api,"adminBookingConfig",JSONArray())
+    fun catalog(api:ApiClient,force:Boolean=false):JSONObject=read(api,"adminBookingConfig",JSONArray(),force)
 }

@@ -100,12 +100,29 @@ internal class R93ReportReader(private val api: ApiClient) {
         require(total>=0 && booking in 0..total && direct==total-booking)
         return total
     }
-    fun usage(): R93ParityPolicy.Usage {
+    private data class UsageCache(val ticket:HNNativeSession.Ticket,val scope:String,
+        val value:R93ParityPolicy.Usage,val checkedAt:Long)
+    private val usageLock=Any()
+    private var usageCache:UsageCache?=null
+    // Separate lock: account totals never block on a large period report.
+    // Share only a short-lived, validated owner read; manual/reconnect reads bypass it.
+    fun usage(force:Boolean=false):R93ParityPolicy.Usage=synchronized(usageLock){
+        val ticket=HNNativeSession.current()
+        val scope=HNNativeSession.verifiedScope(ticket)
+        val now=android.os.SystemClock.elapsedRealtime()
+        val prior=usageCache
+        if(!force && scope?.startsWith("owner\n")==true && prior!=null && prior.scope==scope &&
+            HNNativeSession.isCurrent(prior.ticket) && now>=prior.checkedAt && now-prior.checkedAt<10_000L)
+            return@synchronized prior.value
         val j=ownerRead("adminCustomerAppUsage", JSONArray())
+        val verified=HNNativeSession.verifiedScope(ticket)
+        check(HNNativeSession.isCurrent(ticket)&&verified?.startsWith("owner\n")==true)
         val u=R93ParityPolicy.Usage(number(j,"version"),number(j,"totalAccounts"),number(j,"appAccounts"),
             number(j,"iosAccounts"),number(j,"androidAccounts"),number(j,"recentAppAccounts"),number(j,"webAccounts"),
             number(j,"bothAccounts"),number(j,"unclassifiedAccounts"))
-        require(u.valid) { "Số liệu tài khoản không hợp lệ." }; return u
+        require(u.valid) { "Số liệu tài khoản không hợp lệ." }
+        usageCache=UsageCache(ticket,requireNotNull(verified),u,android.os.SystemClock.elapsedRealtime())
+        u
     }
     companion object {
         internal fun rows(array: JSONArray): List<JSONObject> = (0 until array.length()).map { array.getJSONObject(it) }

@@ -197,6 +197,73 @@ internal fun R93OwnerOverview(
 }
 private val r93Date=DateTimeFormatter.ofPattern("dd/MM/yyyy")
 @Composable
+internal fun R108CustomerUsageReport(reader:R93ReportReader,p:MainActivity.Palette,lifecycle:Lifecycle,
+    session:String,online:Boolean,connectionEpoch:Long,eventRevision:Long,onLogin:()->Unit) {
+    var usage by remember(session){mutableStateOf<R93ParityPolicy.Usage?>(null)}
+    var verifiedTicket by remember(session){mutableStateOf<HNNativeSession.Ticket?>(null)}
+    var confirmedEpoch by remember(session){mutableLongStateOf(-1L)}
+    var confirmedRevision by remember(session){mutableLongStateOf(-1L)}
+    var checkedAt by remember(session){mutableLongStateOf(-1L)}
+    var clock by remember(session){mutableLongStateOf(android.os.SystemClock.elapsedRealtime())}
+    var failed by remember(session){mutableStateOf(false)}
+    var busy by remember(session){mutableStateOf(false)}
+    var refresh by remember(session){mutableIntStateOf(0)}
+    val latestRevision by rememberUpdatedState(eventRevision)
+    LaunchedEffect(session,online,connectionEpoch,refresh){
+        if(!online){busy=false;return@LaunchedEffect}
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED){
+            var lastAttempt=-1L
+            var lastRevision=-1L
+            while(true){
+                clock=android.os.SystemClock.elapsedRealtime()
+                if(R96ReadFreshness.usageRefreshDue(lastAttempt,clock,lastRevision!=latestRevision,failed)){
+                    val revision=latestRevision
+                    val ticket=try{HNNativeSession.current()}catch(e:ApiClient.AuthException){onLogin();return@repeatOnLifecycle}
+                    busy=true
+                    try{
+                        val value=withContext(Dispatchers.IO){reader.usage(force=lastAttempt<0)}
+                        if(HNNativeSession.isCurrent(ticket)){
+                            if(usage!=value)usage=value
+                            verifiedTicket=ticket;confirmedEpoch=connectionEpoch;confirmedRevision=revision
+                            checkedAt=android.os.SystemClock.elapsedRealtime();failed=false
+                        }
+                    }catch(e:CancellationException){throw e}
+                    catch(e:ApiClient.AuthException){usage=null;verifiedTicket=null;onLogin();return@repeatOnLifecycle}
+                    catch(e:Exception){failed=true;if(!HNNativeSession.isCurrent(verifiedTicket)){usage=null;verifiedTicket=null}}
+                    finally{busy=false}
+                    lastAttempt=android.os.SystemClock.elapsedRealtime()
+                    lastRevision=revision
+                }
+                delay(1_000L)
+            }
+        }
+    }
+    val shown=usage.takeIf{HNNativeSession.isCurrent(verifiedTicket)}
+    val fresh=shown!=null && online && !failed && confirmedEpoch==connectionEpoch &&
+        confirmedRevision==eventRevision && checkedAt>=0 && clock>=checkedAt && clock-checkedAt<120_000L
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(p.surface).padding(12.dp),
+        verticalArrangement=Arrangement.spacedBy(6.dp)){
+        Text("Khách dùng app iOS / Android",fontWeight=FontWeight.SemiBold,color=p.ink)
+        Text("Tài khoản có phiên còn hiệu lực · không phải lượt tải",fontSize=12.sp,color=p.secondary)
+        listOf("iPhone / iPad" to shown?.iosAccounts,"Android" to shown?.androidAccounts,
+            "Tổng dùng app" to shown?.appAccounts,"Website" to shown?.webAccounts,
+            "Cả app và web" to shown?.bothAccounts,"Tổng tài khoản khách" to shown?.totalAccounts,
+            "Hoạt động app trong 30 ngày" to shown?.recentAppAccounts,
+            "Chưa xác định / không có phiên" to shown?.unclassifiedAccounts).forEach{(label,n)->
+            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                Text(label,Modifier.weight(1f),fontSize=13.sp,color=p.ink)
+                Text(n?.toString()?:"—",fontWeight=FontWeight.Bold,color=p.ink)
+            }
+        }
+        Row(verticalAlignment=Alignment.CenterVertically){
+            Text(when{fresh->"Đã xác minh";!online->"Ngoại tuyến · chỉ xem";busy->"Đang đồng bộ…";shown!=null->"Bản đã lưu · chưa xác minh mới";else->"Chưa tải được thống kê"},
+                Modifier.weight(1f),fontSize=11.sp,color=p.secondary)
+            TextButton(onClick={refresh++},enabled=online&&!busy){Text("Đồng bộ")}
+        }
+    }
+}
+
+@Composable
 private fun R93Metric(p:MainActivity.Palette,title:String,count:Int?,modifier:Modifier,enabled:Boolean,onClick:()->Unit) {
     Column(modifier.clip(RoundedCornerShape(13.dp)).background(p.surface).clickable(enabled=enabled,onClick=onClick)
         .padding(10.dp).heightIn(min=75.dp),verticalArrangement=Arrangement.spacedBy(5.dp)) {

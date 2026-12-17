@@ -47,7 +47,7 @@ private fun rows(a:JSONArray)= (0 until a.length()).map{a.getJSONObject(it)}
 /** Read-only server availability; a selected slot must be revalidated in the actual editor. */
 @Composable
 internal fun R93AvailabilityScreen(api:ApiClient,p:MainActivity.Palette,lifecycle:Lifecycle,
-    initial:LocalDate, session:String,onCalendar:()->Unit,
+    initial:LocalDate, session:String,eventRevision:Long,onCalendar:()->Unit,
     onBook:(LocalDate,String,Int,String,Int)->Unit,onLogin:()->Unit) {
     var day by remember(session){mutableStateOf(initial.coerceAtLeast(LocalDate.now(R93ParityPolicy.salonZone)))}
     var week by remember(session){mutableStateOf(day)}
@@ -55,6 +55,7 @@ internal fun R93AvailabilityScreen(api:ApiClient,p:MainActivity.Palette,lifecycl
     var service by remember(session){mutableStateOf("")}
     var guests by remember(session){mutableIntStateOf(1)}
     var generation by remember(session){mutableIntStateOf(0)}
+    val latestRevision by rememberUpdatedState(eventRevision)
     var configError by remember(session){mutableStateOf<String?>(null)}
     var configBusy by remember(session){mutableStateOf(false)}
     val services=remember(config){config?.optJSONArray("services")?.let(::rows).orEmpty()}
@@ -83,6 +84,7 @@ internal fun R93AvailabilityScreen(api:ApiClient,p:MainActivity.Palette,lifecycl
     var configRequest by remember(session){mutableIntStateOf(-1)}
     var configAt by remember(session){mutableLongStateOf(-1L)}
     var configTicket by remember(session){mutableStateOf<HNNativeSession.Ticket?>(null)}
+    var previewTicket by remember(session){mutableStateOf<HNNativeSession.Ticket?>(null)}
     val online=network!=null
     LaunchedEffect(session,manager){
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED){
@@ -99,38 +101,52 @@ internal fun R93AvailabilityScreen(api:ApiClient,p:MainActivity.Palette,lifecycl
     LaunchedEffect(session,generation,epoch) {
         val expectedNetwork=network
         val expectedEpoch=epoch
+        val expectedGeneration=generation
+        fun currentAttempt()=R96ReadFreshness.currentAttempt(expectedGeneration,generation,expectedEpoch,epoch)
+        var forceNext=expectedGeneration>0
         configEpoch=-1L;configTicket=null
         if(expectedNetwork==null){configBusy=false;configError="Đang ngoại tuyến. Cần kết nối để xác minh giờ trống.";return@LaunchedEffect}
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED){
             try{
                 while(true){
                     configBusy=true
+                    val revisionAtStart=latestRevision
                     try{
                         val (ticket,value)=withContext(Dispatchers.IO){
                             val credential=HNNativeSession.current()
                             val scope=api.verifiedSessionScope()
                             check(HNNativeSession.isCurrent(credential))
-                            val response=R93SmartReads.catalog(api)
+                            val response=R93SmartReads.catalog(api,force=forceNext)
                             val all=rows(response.getJSONArray("services"))
                             require(all.size<=100 && all.all{it.optString("id").isNotBlank() && it.optInt("minutes") in 5..720} &&
                                 all.map{it.optString("id")}.toSet().size==all.size)
                             check(HNNativeSession.isCurrent(credential)&&api.verifiedSessionScope()==scope&&HNNativeSession.isCurrent(credential))
                             credential to response
                         }
-                        if(epoch==expectedEpoch&&validatedNetwork()==expectedNetwork&&HNNativeSession.isCurrent(ticket)){
+                        if(currentAttempt()&&validatedNetwork()==expectedNetwork&&HNNativeSession.isCurrent(ticket)){
+                            forceNext=false
                             if(config?.toString()!=value.toString()){config=value;verified=emptyMap();failures=emptySet()}
-                            configEpoch=expectedEpoch;configRequest=generation;configAt=android.os.SystemClock.elapsedRealtime();configTicket=ticket;configError=null
+                            previewTicket=ticket
+                            configEpoch=expectedEpoch;configRequest=expectedGeneration;configAt=android.os.SystemClock.elapsedRealtime();configTicket=ticket;configError=null
                         }
                     }catch(e:CancellationException){throw e}
-                    catch(e:ApiClient.AuthException){config=null;onLogin();return@repeatOnLifecycle}
+                    catch(e:ApiClient.AuthException){if(currentAttempt()){config=null;previewTicket=null;onLogin()};return@repeatOnLifecycle}
                     catch(e:Exception){
-                        configEpoch=-1L;configTicket=null
-                        if(e !is java.io.IOException){config=null;verified=emptyMap();selected=""}
-                        configError="Chưa tải được cấu hình dịch vụ."
-                    }finally{configBusy=false}
-                    delay(if(configError==null)45_000L else 15_000L)
+                        if(currentAttempt()){
+                            configEpoch=-1L;configTicket=null
+                            // Transport failures preserve same-session service chips for display.
+                            if(!R96ReadFreshness.retainTransportFailure(HNNativeSession.isCurrent(previewTicket),e is java.io.IOException)){
+                                config=null;previewTicket=null;verified=emptyMap();selected=""
+                            }
+                            configError="Chưa tải được cấu hình dịch vụ. Hãy thử lại."
+                        }
+                    }finally{if(currentAttempt())configBusy=false}
+                    val checkedAt=android.os.SystemClock.elapsedRealtime()
+                    do { delay(1_000L) } while(currentAttempt() &&
+                        android.os.SystemClock.elapsedRealtime()-checkedAt < (if(configError==null)45_000L else 15_000L) &&
+                        (configError!=null || latestRevision==revisionAtStart || android.os.SystemClock.elapsedRealtime()-checkedAt<5_000L))
                 }
-            }finally{configEpoch=-1L;configTicket=null;configBusy=false}
+            }finally{if(currentAttempt()){configEpoch=-1L;configTicket=null;configBusy=false}}
         }
     }
     fun configCurrent(now:Long):Boolean = config!=null && configRequest==generation &&
@@ -220,6 +236,12 @@ internal fun R93AvailabilityScreen(api:ApiClient,p:MainActivity.Palette,lifecycl
             Text("Dịch vụ",color=p.secondary,fontSize=12.sp)
             if(configBusy&&config==null) LinearProgressIndicator(Modifier.fillMaxWidth())
             configError?.let{Text(it,color=MaterialTheme.colorScheme.error)}
+            if(services.isEmpty()){
+                Text(if(configBusy)"Đang kiểm tra danh sách dịch vụ…" else if(configReady)"Máy chủ chưa có dịch vụ nhận lịch." else "Chưa tải được danh sách dịch vụ.",color=p.secondary,fontSize=12.sp)
+                TextButton(onClick={generation++},enabled=online){Text("Tải lại dịch vụ")}
+            } else if(!configReady){
+                Text("Danh mục đã lưu · cần xác minh giờ trống",color=p.secondary,fontSize=12.sp)
+            }
             Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)){
                 services.forEach{s->FilterChip(selected=service==s.optString("id"),onClick={service=s.optString("id");selected=""},label={Text(s.optString("vi").ifBlank{s.optString("sk")}+" · "+s.optInt("minutes")+" phút")})}
             }
@@ -245,7 +267,7 @@ internal fun R93AvailabilityScreen(api:ApiClient,p:MainActivity.Palette,lifecycl
                     }
                 }
             }
-            TextButton(onClick={generation++},enabled=!busy&&!configBusy){Text("Kiểm tra lại")}
+            TextButton(onClick={generation++},enabled=online){Text("Kiểm tra lại")}
             Button(onClick={
                 val currentSlots=verified[day]?.slots?.let{R93ParityPolicy.validSlots(day,it,LocalDateTime.now(R93ParityPolicy.salonZone))}
                 if(slotCurrent(day,android.os.SystemClock.elapsedRealtime())&&currentSlots?.contains(selected)==true)onBook(day,service,guests,selected,serviceMinutes)

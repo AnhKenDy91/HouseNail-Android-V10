@@ -1080,7 +1080,7 @@ class MainActivity : ComponentActivity() {
                                 screen == "services" -> ServiceVisibilityScreen(p)
                                 screen == "waitlist" -> WaitlistScreen(p)
                                 screen == "history" -> BookingHistory(p)
-                                screen == "availability" -> R93AvailabilityScreen(api, p, lifecycle, selectedDay, r93Session, { screen = "main" }, ::openAvailabilityBooking, ::openLogin)
+                                screen == "availability" -> R93AvailabilityScreen(api, p, lifecycle, selectedDay, r93Session, eventRevisionR102, { screen = "main" }, ::openAvailabilityBooking, ::openLogin)
                                 staffAccount && screen == "staff-directory" -> StaffDirectory(p)
                                 staffAccount && screen == "staff-account" -> R93StaffAccount(p)
                                 !staffAccount && screen == "reports" -> Reports(p)
@@ -3591,6 +3591,12 @@ class MainActivity : ComponentActivity() {
                     if(displayable&&!verified)Text("Bản xác nhận trước · chỉ xem",color=p.secondary,fontSize=12.sp)
                     if (reportError.isNotBlank()) Text(reportError, color = MaterialTheme.colorScheme.error)
                     if (reportVisitError.isNotBlank()) Text(reportVisitError, color = MaterialTheme.colorScheme.error)
+                }
+                // Platform counts are account statistics, independent of the selected period.
+                // Keep the entry visible even when the booking report is still loading.
+                if(reportTab=="Tổng quan" && authenticated && !staffAccount && deviceUnlocked) item {
+                    R108CustomerUsageReport(r93ReportReader,p,lifecycle,r93Session,
+                        calendarNetwork!=null,calendarConnectionEpoch,eventRevisionR102,::openLogin)
                 }
                 if (!displayable || summary == null) {
                     item { Text(if (reportBusy) "Đang tải báo cáo…" else "Chưa xác minh được số liệu. Hãy cập nhật.", color = p.secondary) }

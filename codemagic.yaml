@@ -1,7 +1,7 @@
 # R107 canonical Manager Android; manual QA only, no store publishing.
 workflows:
   manager-android-qa:
-    name: HouseNail Manager Android 21.10.153 - R107 QA APK
+    name: HouseNail Manager Android 21.10.155 - R107 QA APK
     instance_type: mac_mini_m2
     max_build_duration: 60
     environment:
@@ -50,10 +50,10 @@ workflows:
           test -x "$signer"
           "$analyzer" manifest print "$apk" > android-qa/manifest.xml
           test "$("$analyzer" manifest application-id "$apk")" = sk.housenail.manager
-          test "$("$analyzer" manifest version-name "$apk")" = 21.10.153-qa
-          test "$("$analyzer" manifest version-code "$apk")" = 153
+          test "$("$analyzer" manifest version-name "$apk")" = 21.10.155-qa
+          test "$("$analyzer" manifest version-code "$apk")" = 155
           "$signer" verify --print-certs "$apk" > android-qa/signature.txt
-          cp "$apk" android-qa/HouseNail-Manager-21.10.153-R107-QA.apk
+          cp "$apk" android-qa/HouseNail-Manager-21.10.155-R107-QA.apk
           python3 - <<'PY'
           import hashlib, json
           from pathlib import Path
@@ -63,8 +63,8 @@ workflows:
           metadata = {
               'app': 'HouseNail Manager',
               'applicationId': 'sk.housenail.manager',
-              'version': '21.10.153-qa',
-              'versionCode': 153,
+              'version': '21.10.155-qa',
+              'versionCode': 155,
               'sourceCommit': proof['sourceCommit'],
               'sha256': hashlib.sha256(apk.read_bytes()).hexdigest(),
               'purpose': 'Debug QA only. Not a signed production release.',
